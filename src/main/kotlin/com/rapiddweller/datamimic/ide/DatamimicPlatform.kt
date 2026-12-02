@@ -9,12 +9,15 @@ import com.intellij.credentialStore.Credentials
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.ide.util.PropertiesComponent
-import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.openapi.application.PathManager
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
-import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
@@ -33,17 +36,24 @@ import com.rapiddweller.datamimic.core.lsp.LspApi
 import com.rapiddweller.datamimic.core.lsp.LspBridge
 import com.rapiddweller.datamimic.core.lsp.LspLink
 import com.rapiddweller.datamimic.core.mcp.McpAccess
+import com.rapiddweller.datamimic.core.mcp.McpCredentialLock
+import com.rapiddweller.datamimic.core.mcp.McpCredentialStore
 import com.rapiddweller.datamimic.core.mcp.McpServer
 import com.rapiddweller.datamimic.core.mcp.ProjectTokensApi
+import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.LocalEditor
 import com.rapiddweller.datamimic.core.workspace.LocksApi
-import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.UploadTaskApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
-import kotlinx.coroutines.CoroutineScope
+import java.net.http.HttpClient
+import java.nio.file.Path
+import java.time.Duration
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -53,12 +63,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import java.net.http.HttpClient
-import java.nio.file.Path
-import java.time.Duration
-import java.time.Instant
-import java.util.UUID
-import java.util.concurrent.atomic.AtomicLong
 
 sealed interface AuthState {
     data object Unknown : AuthState
@@ -174,7 +178,20 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     val generation = GenerationApi(transport)
     val lsp = LspApi(transport)
     private val locks = LocksApi(transport)
-    private val mcpAccess = McpAccess(ProjectTokensApi(transport), ApplicationInfo.getInstance().build.productCode, transport.clientBindingId)
+    private val mcpAccess = McpAccess(
+        ProjectTokensApi(transport), ApplicationInfo.getInstance().build.productCode,
+        object : McpCredentialStore {
+            override fun load(key: String): String? = PasswordSafe.instance.getPassword(mcpCredentials(key))
+            override fun save(key: String, value: String) = PasswordSafe.instance.setPassword(mcpCredentials(key), value)
+            private fun mcpCredentials(key: String) = CredentialAttributes(generateServiceName("DATAMIMIC", "mcp.v1.$key"))
+        },
+        McpCredentialLock(Path.of(PathManager.getConfigPath(), "datamimic-mcp-locks")),
+        warning = { message ->
+            LOG.warn(message)
+            NotificationGroupManager.getInstance().getNotificationGroup("DATAMIMIC")
+                .createNotification(message, NotificationType.WARNING).notify(null)
+        },
+    )
 
     private val workspaces = WorkspaceRegistry<WorkspaceSession>()
 
@@ -325,20 +342,9 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         }
     }
 
-    /** The MCP server of [projectId] as IDE agents need it. Blocking; call off the UI thread. */
-    fun mcpServer(projectId: String): McpServer {
-        val origin = sessions.current()?.origin ?: throw SessionExpiredException()
-        return mcpServer(origin, projectId)
-    }
-
-    /** Refuses to publish a token for a folder owned by another platform. Blocking; call off the UI thread. */
-    fun mcpServer(origin: PlatformOrigin, projectId: String): McpServer {
-        val current = sessions.current()?.origin ?: throw SessionExpiredException()
-        check(current == origin) { "The DATAMIMIC session is connected to another platform." }
-        return mcpAccess.server(origin, projectId)
-    }
-
-    fun mcpRenewalDue(server: McpServer): Instant = mcpAccess.renewalDue(server)
+    /** Publishes the replacement before retiring the previous credential of this folder. */
+    fun publishMcp(origin: PlatformOrigin, projectId: String, directory: Path, completeSetup: Boolean = true, publish: (McpServer) -> Unit): McpServer =
+        mcpAccess.publish(origin, projectId, directory.toRealPath().toString(), completeSetup, publish)
 
     /** A bridge from the IDE's LSP client to the hosted language server of [projectId]; close it when done. */
     fun lspBridge(projectId: String, onRejected: () -> Unit, onLink: (LspLink) -> Unit, log: (String) -> Unit): LspBridge =
@@ -375,15 +381,6 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     private fun finishShutdown(entry: WorkspaceRegistry.Entry<WorkspaceSession>): Deferred<Unit> =
         teardownScope.async {
             checkNotNull(entry.shutdown).await()
-            entry.origin?.let { origin ->
-                try {
-                    mcpAccess.revoke(origin, entry.value.projectId)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // A token left behind after a failed shutdown expires on the platform.
-                }
-            }
             synchronized(this@DatamimicPlatform) {
                 workspaces.remove(entry.value.projectId, entry)
             }

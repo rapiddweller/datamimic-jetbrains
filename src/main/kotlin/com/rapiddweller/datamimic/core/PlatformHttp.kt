@@ -4,12 +4,9 @@
 
 package com.rapiddweller.datamimic.core
 
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonPrimitive
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
@@ -22,6 +19,9 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 
 internal val json = Json {
     ignoreUnknownKeys = true
@@ -95,6 +95,7 @@ sealed interface RequestBody {
 enum class PlatformErrorCode {
     AUTH_ORIGIN_FORBIDDEN,
     CONFLICT,
+    TOKEN_NAME_CONFLICT,
     NOT_FOUND,
     FILE_ETAG_MISMATCH,
     FILE_DESTINATION_EXISTS,
@@ -157,6 +158,7 @@ class PlatformHttp(
     private val sessions: SessionService,
     val clientBindingId: String,
     private val boundOrigin: PlatformOrigin? = null,
+    private val pinnedSession: StoredSession? = null,
 ) {
     constructor(http: HttpClient, sessions: SessionService, clientBindingId: String) : this(http, sessions, clientBindingId, null)
 
@@ -167,6 +169,16 @@ class PlatformHttp(
         return PlatformHttp(http, sessions, clientBindingId, origin)
     }
 
+    fun pinnedTo(origin: PlatformOrigin): PlatformHttp {
+        val session = sessions.current() ?: throw SessionExpiredException()
+        check(session.origin == origin) { "The DATAMIMIC session is connected to another platform." }
+        return PlatformHttp(http, sessions, clientBindingId, origin, session)
+    }
+
+    fun assertCurrentSession() {
+        if (pinnedSession != null && sessions.current() != pinnedSession) throw SessionExpiredException()
+    }
+
     fun send(
         method: HttpMethod,
         path: String,
@@ -174,6 +186,7 @@ class PlatformHttp(
         headers: Map<PlatformHeader, String> = emptyMap(),
     ): PlatformResponse {
         val session = sessions.current() ?: throw SessionExpiredException()
+        if (pinnedSession != null && session != pinnedSession) throw SessionExpiredException()
         check(boundOrigin == null || session.origin == boundOrigin) { "The DATAMIMIC session is connected to another platform." }
         val sessionHeaders = mapOf(
             PlatformHeader.COOKIE to "$SESSION_COOKIE=${session.sessionId}",
