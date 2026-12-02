@@ -73,7 +73,8 @@ Configuration or the Platform UI.
 The plugin never replaces user-owned `.junie/AGENTS.md`, root `AGENTS.md`, `.junie/playbook.md`, or user rules. With
 combined guidance it uses `.junie/rules/datamimic.md` and warns when older Junie may need the routing included manually.
 Exclusive or legacy `.junie/guidelines.md` / `.junie/guidelines/` guidance remains untouched and requires manual
-inclusion. The token-bearing MCP entry is local, Git-ignored, and removed before its project token is revoked.
+inclusion. The token-bearing MCP entry is local, Git-ignored, and removed when the project disconnects.
+PasswordSafe retains the short-lived credential for reuse after restart.
 
 ## AI Assistant MCP
 

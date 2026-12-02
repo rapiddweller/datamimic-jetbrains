@@ -5,135 +5,180 @@
 package com.rapiddweller.datamimic.core.mcp
 
 import com.rapiddweller.datamimic.core.HttpMethod
+import com.rapiddweller.datamimic.core.PlatformErrorCode
 import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.PlatformHeader
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.PlatformOrigin
+import com.rapiddweller.datamimic.core.PlatformUser
 import com.rapiddweller.datamimic.core.encode
 import com.rapiddweller.datamimic.core.encodePath
 import com.rapiddweller.datamimic.core.json
 import com.rapiddweller.datamimic.core.parsePlatformInstant
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
+import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.util.Base64
+import java.util.UUID
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.serializer
+
+internal val MCP_RENEWAL_MARGIN: Duration = Duration.ofHours(4)
 
 @Serializable
-private data class ProjectTokenResponse(
-    val name: String,
-    val token: String,
-    @SerialName("expiration_date") val expirationDate: String,
-)
+private data class TokenMetadata(val name: String, @SerialName("expiration_date") val expirationDate: String)
 
-class ProjectToken(val name: String, val secret: String, val expiresAt: Instant)
+@Serializable
+private data class TokenCreated(val name: String, val token: String, @SerialName("expiration_date") val expirationDate: String)
 
-/** Project access tokens: besides its own OAuth, the only credential the platform MCP server accepts. */
-class ProjectTokensApi(private val http: PlatformHttp) {
-    fun boundTo(origin: PlatformOrigin) = ProjectTokensApi(http.boundTo(origin))
+@Serializable
+private data class TokenAccess(@SerialName("assignable_token_roles") val roles: List<String>)
 
-    fun list(projectId: String): List<ProjectToken> =
-        json.decodeFromString(ListSerializer(ProjectTokenResponse.serializer()), http.getJson(base(projectId))).map(::toToken)
-
-    fun create(projectId: String, name: String, expiresAt: Instant): ProjectToken {
-        val body = buildJsonObject {
-            put("name", name)
-            putJsonArray("scopes") { add("api") }
-            put("expiration_date", expiresAt.toString())
-        }
-        return toToken(json.decodeFromString(ProjectTokenResponse.serializer(), http.postJson(base(projectId), body.toString())))
-    }
-
-    /** A token that is already gone counts as deleted: another window of this IDE may have removed it first. */
-    fun delete(projectId: String, name: String) {
-        try {
-            http.send(HttpMethod.DELETE, "${base(projectId)}/${encodePath(name)}")
-        } catch (e: PlatformException) {
-            if (e.status != 404) throw e
-        }
-    }
-
-    private fun base(projectId: String) = "/api/v2/projects/${encode(projectId)}/project-access-tokens"
-
-    private fun toToken(response: ProjectTokenResponse) = ProjectToken(response.name, response.token, parsePlatformInstant(response.expirationDate))
+@Serializable
+class ProjectToken(val name: String, val secret: String, val expirationDate: String) {
+    val expiresAt: Instant get() = parsePlatformInstant(expirationDate)
 }
 
-/** Everything an IDE agent needs to reach the active project's MCP server. */
+@Serializable
+private data class Credentials(val active: ProjectToken? = null, val pending: ProjectToken? = null)
+
+interface McpCredentialStore {
+    fun load(key: String): String?
+    fun save(key: String, value: String)
+}
+
+/** Serializes secret changes and agent publication across IDE processes. */
+class McpCredentialLock(private val directory: Path, private val timeout: Duration = Duration.ofMinutes(3)) {
+    @Synchronized
+    fun <T> withLock(key: String, action: () -> T): T {
+        Files.createDirectories(directory)
+        FileChannel.open(directory.resolve("$key.lock"), StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE).use { channel ->
+            val deadline = System.nanoTime() + timeout.toNanos()
+            while (true) {
+                val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
+                if (lock != null) return lock.use { action() }
+                if (System.nanoTime() >= deadline) throw McpCredentialLockTimeout()
+                Thread.sleep(25)
+            }
+        }
+    }
+}
+
+class McpCredentialLockTimeout : RuntimeException("Timed out waiting for the MCP credential lock.")
+
+class ProjectTokensApi(private val http: PlatformHttp) {
+    fun boundTo(origin: PlatformOrigin) = ProjectTokensApi(http.pinnedTo(origin))
+    fun assertCurrent() = http.assertCurrentSession()
+    fun accountId(): Long = json.decodeFromString<PlatformUser>(http.getJson("/api/v2/me")).id
+    fun roles(projectId: String): List<String> {
+        val roles = json.decodeFromString<TokenAccess>(http.getJson("/api/v2/projects/${encode(projectId)}/access")).roles
+        require(roles.all { it in listOf("viewer", "runner", "editor") }) { "The platform returned an unknown token role." }
+        return roles
+    }
+    fun list(projectId: String): Map<String, Instant> =
+        json.decodeFromString(ListSerializer(TokenMetadata.serializer()), http.getJson(base(projectId)))
+            .associate { it.name to parsePlatformInstant(it.expirationDate) }
+
+    fun create(projectId: String, name: String, expiresAt: Instant, role: String): ProjectToken {
+        val body = buildJsonObject {
+            put("name", name)
+            put("role", role)
+            put("expiration_date", expiresAt.toString())
+        }
+        val created = json.decodeFromString<TokenCreated>(http.postJson(base(projectId), body.toString()))
+        require(created.token.isNotBlank()) { "The platform returned an empty token secret." }
+        return ProjectToken(created.name, created.token, created.expirationDate)
+    }
+    fun delete(projectId: String, name: String) {
+        try { http.send(HttpMethod.DELETE, "${base(projectId)}/${encodePath(name)}") }
+        catch (e: PlatformException) { if (e.status != 404) throw e }
+    }
+    private fun base(projectId: String) = "/api/v2/projects/${encode(projectId)}/project-access-tokens"
+}
+
 data class McpServer(val url: String, val headers: Map<String, String>, val expiresAt: Instant)
 
-/**
- * Hands IDE agents the platform MCP server of a project. The session cookie is not accepted there, so agents get a
- * short-lived project token: one per IDE process and project, shared by all windows and agents in that process.
- */
+/** Stores a create-only secret before publishing it to one local MCP setup. */
 class McpAccess(
     private val tokens: ProjectTokensApi,
     private val productCode: String,
-    private val clientBindingId: String,
+    private val store: McpCredentialStore,
+    private val lock: McpCredentialLock,
+    private val warning: (String) -> Unit,
     private val clock: Clock = Clock.systemUTC(),
 ) {
-    /** Blocking; call off the UI thread. */
-    fun server(origin: PlatformOrigin, projectId: String): McpServer {
-        val token = usableToken(tokens.boundTo(origin), projectId, tokenName(origin, projectId))
-        return McpServer(
-            url = "${origin.value}/api/v2/mcp/projects/${encode(projectId)}",
-            headers = mapOf(
-                PlatformHeader.AUTHORIZATION.wireName to "Bearer ${token.secret}",
-                // WHY: without a stable binding every MCP request would count as a new client and lose its file locks.
-                PlatformHeader.CLIENT_BINDING.wireName to agentBinding(projectId),
-            ),
-            expiresAt = token.expiresAt,
-        )
-    }
-
-    /** When [server] should be called again so agents never hold an expired token. */
-    fun renewalDue(server: McpServer): Instant = server.expiresAt.minus(MIN_REMAINING)
-
-    /** Blocking; call off the UI thread. Only when no window of this IDE uses the project's MCP server anymore. */
-    fun revoke(origin: PlatformOrigin, projectId: String) {
-        val baseName = tokenName(origin, projectId)
-        val boundTokens = tokens.boundTo(origin)
-        boundTokens.list(projectId).filter { ownsToken(it.name, baseName) }.forEach { boundTokens.delete(projectId, it.name) }
-    }
-
-    private fun usableToken(tokens: ProjectTokensApi, projectId: String, baseName: String): ProjectToken {
-        val now = clock.instant()
-        val existing = tokens.list(projectId).filter { ownsToken(it.name, baseName) }
-        existing.maxByOrNull(ProjectToken::expiresAt)?.takeIf { it.expiresAt.isAfter(now.plus(MIN_REMAINING)) }?.let { return it }
-        // WHY: another open window may still point at it; expire it naturally after the replacement is published.
-        existing.filter { !it.expiresAt.isAfter(now) }.forEach { tokens.delete(projectId, it.name) }
-        val name = "$baseName-${now.epochSecond}"
-        return try {
-            tokens.create(projectId, name, now.plus(LIFETIME))
-        } catch (e: PlatformException) {
-            if (e.status != 400) throw e
-            // WHY: another window of this IDE created the same token at the same moment; reuse the winner.
-            tokens.list(projectId).firstOrNull { it.name == name && it.expiresAt.isAfter(now) } ?: throw e
+    fun publish(origin: PlatformOrigin, projectId: String, setup: String, completeSetup: Boolean = true, publish: (McpServer) -> Unit): McpServer {
+        val api = tokens.boundTo(origin)
+        val account = api.accountId()
+        val key = digest(json.encodeToString(ListSerializer(serializer<String>()),
+            listOf(productCode, origin.value, account.toString(), projectId, setup)))
+        return lock.withLock(key) {
+            api.assertCurrent()
+            val raw = store.load(key)
+            val stored = raw?.let { runCatching { json.decodeFromString<Credentials>(it) }.getOrNull() } ?: Credentials()
+            val allowedRoles = api.roles(projectId)
+            val role = listOf("editor", "runner", "viewer").firstOrNull { it in allowedRoles }
+                ?: error("Your project access does not allow MCP token creation. Review your permissions and reconnect.")
+            val metadata = api.list(projectId)
+            val now = clock.instant()
+            val active = stored.active
+            if (active != null && stored.pending == null && active.expiresAt.isAfter(now) && active.name !in metadata) {
+                store.save(key, json.encodeToString(Credentials.serializer(), Credentials()))
+                error("The MCP token was revoked. Reconnect to create a replacement.")
+            }
+            val credential = listOfNotNull(stored.pending, active).firstOrNull {
+                it.secret.isNotBlank() && it.expiresAt.isAfter(now.plus(MCP_RENEWAL_MARGIN)) &&
+                    metadata[it.name]?.isAfter(now.plus(MCP_RENEWAL_MARGIN)) == true
+            } ?: create(api, projectId, key, role, now).also {
+                try { store.save(key, json.encodeToString(Credentials.serializer(), stored.copy(pending = it))) }
+                catch (e: Exception) { revoke(api, projectId, it); throw e }
+            }
+            val server = McpServer("${origin.value}/api/v2/mcp/projects/${encode(projectId)}", mapOf(
+                PlatformHeader.AUTHORIZATION.wireName to "Bearer ${credential.secret}",
+                PlatformHeader.CLIENT_BINDING.wireName to "dm-agent-${key.take(32)}",
+            ), credential.expiresAt)
+            api.assertCurrent()
+            publish(server)
+            // Startup publishes Junie first; keep both secrets until all setup agents receive the replacement.
+            if (!completeSetup) return@withLock server
+            try { store.save(key, json.encodeToString(Credentials.serializer(), Credentials(active = credential))) }
+            catch (_: Exception) {
+                warning("MCP is configured, but saving its credential state failed. The saved secret is retained.")
+                return@withLock server
+            }
+            listOfNotNull(stored.active, stored.pending).filter { it.name != credential.name }.forEach { revoke(api, projectId, it) }
+            server
         }
     }
 
-    private fun ownsToken(name: String, baseName: String) =
-        name == baseName || name.matches(Regex("${Regex.escape(baseName)}-\\d+"))
-
-    private fun tokenName(origin: PlatformOrigin, projectId: String) =
-        "dm-mcp-jb-" + digest("$productCode|${origin.value}|$projectId|$clientBindingId").take(40)
-
-    private fun agentBinding(projectId: String) = "dm-agent-" + digest("$clientBindingId|$projectId").take(32)
-
-    private fun digest(value: String): String =
-        Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
-
+    private fun create(api: ProjectTokensApi, projectId: String, key: String, role: String, now: Instant): ProjectToken {
+        repeat(3) { attempt ->
+            try { return api.create(projectId, "dm-jb-${key.take(16)}-${UUID.randomUUID()}", now.plus(LIFETIME), role) }
+            catch (e: PlatformException) {
+                if (e.status != 409 || e.code != PlatformErrorCode.TOKEN_NAME_CONFLICT || attempt == 2) throw e
+            }
+        }
+        error("Token creation attempts exhausted.")
+    }
+    private fun revoke(api: ProjectTokensApi, projectId: String, token: ProjectToken) {
+        try { api.delete(projectId, token.name) }
+        catch (_: Exception) { warning("An unused MCP token could not be revoked. It will expire automatically.") }
+    }
+    private fun digest(value: String): String = Base64.getUrlEncoder().withoutPadding()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
     private companion object {
         val LIFETIME: Duration = Duration.ofHours(24)
-
-        /** Renewed this long before it expires, so a working agent is not cut off mid-task. */
-        val MIN_REMAINING: Duration = Duration.ofHours(4)
     }
 }
 

@@ -6,14 +6,6 @@ package com.rapiddweller.datamimic.core
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.add
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonArray
-import kotlinx.serialization.json.putJsonObject
 import java.net.InetSocketAddress
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets.ISO_8859_1
@@ -24,6 +16,14 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 
 /** One accepted start of an upload task, as the platform read it. */
 class UploadTaskStart(val fileType: String, val dir: String, val customFields: String, val sourceName: String, val bytes: ByteArray) {
@@ -160,6 +160,10 @@ class FakePlatform : AutoCloseable {
     /** Project access tokens of "p1": name → (secret, expiration as the platform serializes it). */
     val projectTokens = linkedMapOf<String, Pair<String, String>>()
     private var tokenSerial = 0
+    var tokenRoles = listOf("viewer", "runner", "editor")
+    var tokenConflicts = 0
+    var tokenCreateCalls = 0
+    var accountId = 7
 
     /** Whether the project has its hosted language server turned on. */
     @Volatile var lspEnabled = true
@@ -181,7 +185,7 @@ class FakePlatform : AutoCloseable {
             cookie(exchange)?.let(revokedSessions::add)
             exchange.respond(204, "")
         }
-        authenticated("/api/v2/me") { it.respond(200, """{"id":7,"email":"ada@example.com","first_name":"Ada"}""") }
+        authenticated("/api/v2/me") { it.respond(200, """{"id":$accountId,"email":"ada@example.com","first_name":"Ada"}""") }
         authenticated("/api/v2/projects/search") { exchange ->
             val page = Regex(""""page":(\d+)""").find(exchange.body())!!.groupValues[1].toInt()
             exchange.respond(200, projectPages[page - 1])
@@ -475,15 +479,22 @@ class FakePlatform : AutoCloseable {
             Regex(""""lsp":\{"enabled":(true|false)\}""").find(projectUpdates.last())?.let { lspEnabled = it.groupValues[1].toBoolean() }
             exchange.respond(200, """{"identifier":"p1"}""")
         }
+        authenticated("/api/v2/projects/p1/access") { exchange ->
+            exchange.respond(200, "{\"assignable_token_roles\":" + tokenRoles.joinToString(",", "[", "]") { "\"$it\"" } + "}")
+        }
         authenticated("/api/v2/projects/p1/project-access-tokens") { exchange ->
             val name = exchange.projectPath("/api/v2/projects/p1/project-access-tokens").removePrefix("/")
             when (exchange.requestMethod) {
-                "GET" -> exchange.respond(200, projectTokens.entries.joinToString(",", "[", "]") { (tokenName, value) -> tokenJson(tokenName, value) })
+                "GET" -> exchange.respond(200, projectTokens.entries.joinToString(",", "[", "]") { (tokenName, value) -> tokenJson(tokenName, value, false) })
                 "DELETE" -> if (projectTokens.remove(name) == null) exchange.error(404, "NOT_FOUND", "missing") else exchange.respond(204, "")
                 else -> {
                     val body = exchange.body()
                     val requested = Regex(""""name":"([^"]+)"""").find(body)!!.groupValues[1]
-                    if (requested in projectTokens) return@authenticated exchange.error(400, "BAD_REQUEST", "Token name exists")
+                    tokenCreateCalls++
+                    val role = Regex("\"role\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    if (role == null) return@authenticated exchange.error(422, "VALIDATION_ERROR", "role is required")
+                    if (role !in tokenRoles) return@authenticated exchange.error(403, "TOKEN_ROLE_NOT_ALLOWED", "role is not allowed")
+                    if (requested in projectTokens || tokenConflicts-- > 0) return@authenticated exchange.error(409, "TOKEN_NAME_CONFLICT", "Token name exists")
                     // The platform stores naive UTC timestamps and returns them without an offset.
                     val expires = Regex(""""expiration_date":"([^"]+)"""").find(body)!!.groupValues[1].removeSuffix("Z")
                     projectTokens[requested] = "secret-${++tokenSerial}" to expires
@@ -515,8 +526,8 @@ class FakePlatform : AutoCloseable {
         return outputs.map { it.first }
     }
 
-    private fun tokenJson(name: String, value: Pair<String, String>) =
-        """{"tc_creation":"2026-09-23T00:00:00","name":"$name","scopes":["api"],"expiration_date":"${value.second}","token":"${value.first}"}"""
+    private fun tokenJson(name: String, value: Pair<String, String>, secret: Boolean = true) =
+        """{"tc_creation":"2026-09-23T00:00:00","name":"$name","role":"editor","expiration_date":"${value.second}"${if (secret) ",\"token\":\"${value.first}\"" else ""}}"""
 
     private fun ownsLock(exchange: HttpExchange, generation: String?) =
         lockOwner != null && lockOwner == exchange.requestHeaders.getFirst("X-DATAMIMIC-Client-Binding") && generation == lockGeneration

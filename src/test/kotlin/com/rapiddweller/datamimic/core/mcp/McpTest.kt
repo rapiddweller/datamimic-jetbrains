@@ -9,8 +9,17 @@ import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.json
 import com.rapiddweller.datamimic.core.process.runCommand
-import kotlinx.serialization.json.jsonObject
+import java.io.File
+import java.net.http.HttpClient
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -24,15 +33,6 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.File
-import java.net.http.HttpClient
-import java.nio.file.Files
-import java.nio.file.Path
-import java.nio.file.attribute.PosixFilePermissions
-import java.time.Clock
-import java.time.Duration
-import java.time.Instant
-import java.time.ZoneOffset
 
 class McpTest {
     @get:Rule
@@ -49,7 +49,17 @@ class McpTest {
         override fun getZone() = ZoneOffset.UTC
         override fun withZone(zone: java.time.ZoneId) = this
     }
-    private val access = McpAccess(tokens, "IU", "ide-binding", clock)
+    private val secrets = mutableMapOf<String, String>()
+    private val store = object : McpCredentialStore {
+        override fun load(key: String) = secrets[key]
+        override fun save(key: String, value: String) { secrets[key] = value }
+    }
+    private val lockDirectory by lazy { temp.newFolder("locks").toPath() }
+    private val lock by lazy { McpCredentialLock(lockDirectory) }
+    private fun newAccess(product: String = "IU") = McpAccess(tokens, product, store, lock, {}, clock)
+    private val access by lazy { newAccess() }
+    private fun McpAccess.server(origin: com.rapiddweller.datamimic.core.PlatformOrigin, projectId: String): McpServer =
+        publish(origin, projectId, "folder-a") {}
 
     @Before
     fun signIn() {
@@ -69,11 +79,10 @@ class McpTest {
         assertTrue(binding.matches(Regex("^[A-Za-z0-9_.:-]{1,128}$")))
         assertNotEquals("agents never share the IDE's own lock identity", "ide-binding", binding)
         assertEquals(Instant.parse("2026-09-24T08:00:00Z"), server.expiresAt)
-        assertEquals(Instant.parse("2026-09-24T04:00:00Z"), access.renewalDue(server))
     }
 
     @Test
-    fun `a token with enough time left is reused, then a replacement leaves the old token valid`() {
+    fun `a token is reused and its replacement retires the old token after publication`() {
         val first = access.server(platform.origin, "p1")
         now = now.plus(Duration.ofHours(12))
         assertEquals(first.headers["Authorization"], access.server(platform.origin, "p1").headers["Authorization"])
@@ -82,29 +91,162 @@ class McpTest {
         val renewed = access.server(platform.origin, "p1")
 
         assertEquals("Bearer secret-2", renewed.headers["Authorization"])
-        assertEquals(2, platform.projectTokens.size)
-        assertTrue(platform.projectTokens.values.any { it.first == "secret-1" })
+        assertEquals(1, platform.projectTokens.size)
+        assertFalse(platform.projectTokens.values.any { it.first == "secret-1" })
     }
 
     @Test
-    fun `revoking removes the token and tolerates one that is already gone`() {
+    fun `restart reuses the local secret from a metadata only list`() {
+        val first = access.server(platform.origin, "p1")
+        assertEquals(first.headers, newAccess().server(platform.origin, "p1").headers)
+        assertEquals(1, platform.tokenCreateCalls)
+    }
+
+    @Test
+    fun `accounts products and setups have separate secrets`() {
+        val first = access.server(platform.origin, "p1")
+        val other = newAccess("PY").server(platform.origin, "p1")
+        val folder = access.publish(platform.origin, "p1", "folder-b") {}
+        platform.accountId = 8
+        val account = access.server(platform.origin, "p1")
+        assertEquals(4, setOf(first, other, folder, account).map { it.headers["Authorization"] }.toSet().size)
+    }
+
+    @Test
+    fun `migration creates a replacement without reading or deleting a legacy secret`() {
+        platform.projectTokens["legacy"] = "hidden" to "2099-01-01T00:00:00"
         access.server(platform.origin, "p1")
+        assertTrue(platform.projectTokens.containsKey("legacy"))
+        assertEquals(1, platform.tokenCreateCalls)
+    }
 
-        access.revoke(platform.origin, "p1")
-        access.revoke(platform.origin, "p1")
+    @Test
+    fun `empty roles do not create a token`() {
+        platform.tokenRoles = emptyList()
+        assertThrows(IllegalStateException::class.java) { access.server(platform.origin, "p1") }
+        assertEquals(0, platform.tokenCreateCalls)
+    }
 
+    @Test
+    fun `conflicts use fresh names with a bounded budget`() {
+        platform.tokenConflicts = 1
+        access.server(platform.origin, "p1")
+        assertEquals(2, platform.tokenCreateCalls)
+        platform.tokenConflicts = 10
+        assertThrows(com.rapiddweller.datamimic.core.PlatformException::class.java) {
+            access.publish(platform.origin, "p1", "other") {}
+        }
+        assertEquals(5, platform.tokenCreateCalls)
+        assertEquals(1, platform.projectTokens.size)
+    }
+
+    @Test
+    fun `failed publication keeps both secrets and recovery retires the old token`() {
+        access.server(platform.origin, "p1")
+        now = now.plus(Duration.ofHours(21))
+        assertThrows(IllegalStateException::class.java) {
+            access.publish(platform.origin, "p1", "folder-a") { error("publish failed") }
+        }
+        assertEquals(2, platform.projectTokens.size)
+        val renewed = newAccess().publish(platform.origin, "p1", "folder-a") {
+            assertEquals(2, platform.projectTokens.size)
+        }
+        assertEquals("Bearer secret-2", renewed.headers["Authorization"])
+        assertEquals(1, platform.projectTokens.size)
+        assertEquals(2, platform.tokenCreateCalls)
+    }
+
+    @Test
+    fun `concurrent setups reuse a single credential`() {
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val futures = (1..2).map { pool.submit<McpServer> { McpAccess(tokens, "IU", store, McpCredentialLock(lockDirectory), {}, clock).server(platform.origin, "p1") } }
+            assertEquals(futures[0].get().headers, futures[1].get().headers)
+            assertEquals(1, platform.tokenCreateCalls)
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test
+    fun `Junie preparation does not retire credentials used by the other agents`() {
+        access.server(platform.origin, "p1")
+        now = now.plus(Duration.ofHours(21))
+        val prepared = access.publish(platform.origin, "p1", "folder-a", completeSetup = false) {}
+        assertEquals(2, platform.projectTokens.size)
+        assertEquals(prepared.headers, access.server(platform.origin, "p1").headers)
+        assertEquals(1, platform.projectTokens.size)
+    }
+
+    @Test
+    fun `journal promotion failure keeps the published secret for restart`() {
+        val warnings = mutableListOf<String>()
+        var writes = 0
+        val failingStore = object : McpCredentialStore {
+            override fun load(key: String) = store.load(key)
+            override fun save(key: String, value: String) {
+                if (++writes == 2) error("keychain locked")
+                store.save(key, value)
+            }
+        }
+        val publisher = McpAccess(tokens, "IU", failingStore, lock, warnings::add, clock)
+        val first = publisher.server(platform.origin, "p1")
+        assertEquals(1, warnings.size)
+        assertEquals(first.headers, newAccess().server(platform.origin, "p1").headers)
+        assertEquals(1, platform.tokenCreateCalls)
+    }
+
+    @Test
+    fun `failure to store a new secret never publishes it`() {
+        val failingStore = object : McpCredentialStore {
+            override fun load(key: String): String? = null
+            override fun save(key: String, value: String) { error("keychain locked") }
+        }
+        val publisher = McpAccess(tokens, "IU", failingStore, lock, {}, clock)
+        var published = false
+        assertThrows(IllegalStateException::class.java) {
+            publisher.publish(platform.origin, "p1", "folder-a") { published = true }
+        }
+        assertFalse(published)
         assertTrue(platform.projectTokens.isEmpty())
     }
 
     @Test
-    fun `separate IDE instances never share a project token`() {
-        val otherInstance = McpAccess(tokens, "IU", "other-ide-binding", clock)
+    fun `revocation stops setup and requires an explicit reconnect`() {
+        access.server(platform.origin, "p1")
+        platform.projectTokens.clear()
+        assertThrows(IllegalStateException::class.java) { access.server(platform.origin, "p1") }
+        assertEquals(1, platform.tokenCreateCalls)
+        access.server(platform.origin, "p1")
+        assertEquals(2, platform.tokenCreateCalls)
+    }
 
-        val first = access.server(platform.origin, "p1")
-        val second = otherInstance.server(platform.origin, "p1")
+    @Test
+    fun `a pinned token session refuses a replaced login`() {
+        val bound = tokens.boundTo(platform.origin)
+        sessions.expire(checkNotNull(sessions.current()))
+        assertThrows(com.rapiddweller.datamimic.core.SessionExpiredException::class.java) { bound.list("p1") }
+    }
 
-        assertNotEquals(first.headers["Authorization"], second.headers["Authorization"])
-        assertEquals(2, platform.projectTokens.size)
+    @Test
+    fun `creator demotion stops token creation`() {
+        access.server(platform.origin, "p1")
+        now = now.plus(Duration.ofHours(21))
+        platform.tokenRoles = emptyList()
+        assertThrows(IllegalStateException::class.java) { access.server(platform.origin, "p1") }
+        assertEquals(1, platform.tokenCreateCalls)
+        assertEquals(1, platform.projectTokens.size)
+    }
+
+    @Test
+    fun `lock contention has a distinct retryable timeout`() {
+        access.server(platform.origin, "p1")
+        val key = secrets.keys.single()
+        java.nio.channels.FileChannel.open(lockDirectory.resolve("$key.lock"), java.nio.file.StandardOpenOption.WRITE).use { channel ->
+            channel.lock().use {
+                val waiting = McpAccess(tokens, "IU", store, McpCredentialLock(lockDirectory, Duration.ZERO), {}, clock)
+                assertThrows(McpCredentialLockTimeout::class.java) { waiting.server(platform.origin, "p1") }
+            }
+        }
+        assertEquals(1, platform.tokenCreateCalls)
     }
 
     @Test

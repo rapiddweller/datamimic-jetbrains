@@ -4,14 +4,14 @@
 
 package com.rapiddweller.datamimic.core
 
+import java.io.File
+import java.net.http.HttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.net.http.HttpClient
 
 class SessionTest {
     private val platform = FakePlatform()
@@ -149,7 +149,7 @@ class SessionTest {
         }
 
         assertEquals(404 to PlatformErrorCode.NOT_FOUND, missing.status to missing.code)
-        assertEquals("BAD_REQUEST is not a code the plugin acts on", 400 to PlatformErrorCode.UNKNOWN, unknown.status to unknown.code)
+        assertEquals("Unknown validation codes remain UNKNOWN", 422 to PlatformErrorCode.UNKNOWN, unknown.status to unknown.code)
     }
 
     @Test

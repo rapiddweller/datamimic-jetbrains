@@ -23,15 +23,23 @@ flowchart LR
   A --> T["Project token, 24 h"]
   T --> C["Register Claude Code"]
   X["Window closes"] --> U["Unregister token-based agents"]
-  U --> D["Deactivate: locks back, token revoked if no window uses the project"]
+  U --> D["Deactivate: release locks; retain the credential until expiry"]
 ```
 
 - Files, locks, live updates, generation (including its local Run Configurations) and agents of a window belong to its
   project. A window whose folder belongs to another platform than the one signed in stays unconnected and says so.
 - Header-based IDE agents reach the platform MCP server with a project access token: the MCP endpoint does not accept
-  the session cookie ([ADR 0001](0001-platform-session-auth.md)). One token per IDE process and project is shared by
-  its windows. A replacement is created and published four hours before expiry; the prior token is left to expire so
-  another open window is never cut off. Plugin-owned tokens are revoked when the last window leaves the project.
+  the session cookie ([ADR 0001](0001-platform-session-auth.md)). PasswordSafe stores credentials by IDE product, platform, account, project, and local setup folder.
+  GET responses contain metadata only. Creation sends the highest role allowed by `assignable_token_roles`.
+  An empty role list stops setup. A missing local secret requires a replacement.
+  Renewal starts four hours before expiry. A file lock serializes credential storage and publication for each setup.
+  The plugin saves the new secret before publication. It revokes the previous token only after all setup agents receive the replacement.
+  Junie preparation retains both secrets until the complete setup succeeds.
+  Disconnect removes agent configuration and retains the credential for restart.
+  Transient failures retry at most 17 times: 5 minutes, 10 minutes, then 15 minutes per retry.
+  The first setup also retries. A success starts a new series of retries.
+  An agent registration failure counts as transient. The other agents stay connected.
+  Permission failures stop automatic retries. Token cleanup failures leave the unused token to expire.
 - Agents get their own client binding, never the IDE's, so their file locks are separate from the editor's.
 - Registration, per agent:
   - **Claude Code:** `claude mcp add --scope local` in the project directory. The token stays in the user's Claude
@@ -80,3 +88,19 @@ flowchart LR
   default-off project setting.
 - Manual release check: open a fresh DATAMIMIC project and start new Junie and AI Assistant chats; existing chats may
   cache earlier MCP and guidance state.
+
+## Create-only credential delivery
+
+```mermaid
+flowchart TD
+  A[Read access and token metadata] --> B{Local secret usable?}
+  B -->|Yes| E[Publish to setup agents]
+  B -->|No| C[Create PAT with an allowed role]
+  C --> D[Save pending secret in PasswordSafe]
+  D --> E
+  E -->|Success for all agents| F[Save active secret]
+  F --> G[Revoke the previous token]
+  E -->|Failure| H[Keep both secrets]
+  F -->|Storage failure| I[Keep published binding and pending secret]
+  H --> J[Bounded retry for transient errors only]
+```
