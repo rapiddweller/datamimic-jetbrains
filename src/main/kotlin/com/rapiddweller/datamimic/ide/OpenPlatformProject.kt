@@ -22,13 +22,13 @@ import com.rapiddweller.datamimic.core.PlatformProject
 import com.rapiddweller.datamimic.core.mcp.McpServer
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
+import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.nio.file.Path
 
 /** Where platform projects are kept on this computer. */
 private val PROJECTS_HOME: Path = Path.of(System.getProperty("user.home"), "DATAMIMIC")
@@ -126,10 +126,11 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
                 workspacePrepared = true
                 workspace.sync.syncNow()
                 try {
-                    val server = platform.mcpServer(origin, target.id)
-                    registerJunieProject(projectRoot, EnvironmentUtil.getValue("PATH"), server).also {
-                        junieServer = server
+                    var warnings = emptyList<String>()
+                    junieServer = platform.publishMcp(origin, target.id, projectRoot, completeSetup = false) { server ->
+                        warnings = registerJunieProject(projectRoot, EnvironmentUtil.getValue("PATH"), server)
                     }
+                    warnings
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {

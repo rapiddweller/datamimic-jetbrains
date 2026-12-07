@@ -29,18 +29,21 @@ import com.rapiddweller.datamimic.core.mcp.ClaudeCodeAgent
 import com.rapiddweller.datamimic.core.mcp.GitIgnore
 import com.rapiddweller.datamimic.core.mcp.JunieAgent
 import com.rapiddweller.datamimic.core.mcp.McpAgent
-import com.rapiddweller.datamimic.core.mcp.Publication
+import com.rapiddweller.datamimic.core.mcp.McpRenewalSchedule
 import com.rapiddweller.datamimic.core.mcp.McpServer
+import com.rapiddweller.datamimic.core.mcp.Publication
 import com.rapiddweller.datamimic.core.process.findOnPath
-import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.FolderClaimException
+import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import com.rapiddweller.datamimic.core.workspace.WorkspaceUpdate
 import com.rapiddweller.datamimic.ide.editing.PlatformEditors
 import com.rapiddweller.datamimic.ide.generation.ensureNativeRunConfiguration
-import kotlinx.coroutines.CoroutineScope
+import java.nio.file.Path
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,10 +51,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.nio.file.Path
-import java.time.Duration
-import java.time.Instant
-import kotlin.coroutines.coroutineContext
 
 /**
  * The platform project this IDE window is the local copy of, like the one open project in the platform UI. The
@@ -70,10 +69,20 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     private val connection = AgentConnection(
         activate = { platform.activate(it, checkNotNull(folder)) },
         deactivate = platform::deactivate,
-        server = { projectId -> platform.mcpServer(checkNotNull(identity).origin, projectId) },
+        server = { projectId, publish -> platform.publishMcp(checkNotNull(identity).origin, projectId, checkNotNull(folder).root, publish = publish) },
         agents = ::agents,
+        cleanupFailed = { failures ->
+            // WHY: this also runs while the window closes, so the notification must not depend on the project.
+            group().createNotification(
+                "DATAMIMIC could not remove the MCP configuration of these agents. " +
+                    "Their configuration can still contain a project token until it expires. Remove it manually:\n" +
+                    failures.joinToString("\n"),
+                NotificationType.WARNING,
+            ).notify(null)
+        },
     )
     private var renewal: Job? = null
+    private val renewalSchedule = McpRenewalSchedule()
     private var reconnect: Job? = null
     private var updates: Job? = null
     private var missingNotice: Notification? = null
@@ -89,12 +98,14 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
                         } else {
                             reconnect?.cancel()
                             renewal?.cancel()
+                            renewalSchedule.reset()
                             withContext(Dispatchers.IO) { connection.leave() }
                             notifyOtherPlatform(identity)
                         }
                         // WHY: an expired session keeps the folder's sync state, so local edits upload after signing in again.
                         is AuthState.SignedOut -> {
                             renewal?.cancel()
+                            renewalSchedule.reset()
                             withContext(Dispatchers.IO) { connection.unregisterAgents() }
                         }
                         AuthState.Unknown -> Unit
@@ -107,7 +118,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** The window's platform session while it is connected. */
     fun session(): WorkspaceSession? = identity?.let { platform.existingWorkspace(it.projectId) }
 
-    /** Before signing out: disconnects the agents and gives locks and their token back while the session still exists. */
+    /** Before signing out: disconnects the agents and releases their locks while the session still exists. */
     suspend fun disconnectForSignOut() {
         renewal?.cancel()
         withContext(Dispatchers.IO) {
@@ -115,7 +126,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
         }
     }
 
-    /** UI thread, while the window closes: agents must not keep a live token for a window that is gone. */
+    /** UI thread, while the window closes: remove agent configuration when the window closes. */
     internal fun leaveOnClose() {
         renewal?.cancel()
         runWithModalProgressBlocking(project, "Disconnecting DATAMIMIC agents") {
@@ -131,16 +142,14 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
         if (renewal != coroutineContext[Job]) renewal?.cancel()
         val publication = withContext(Dispatchers.IO) { connection.connect(target.projectId) }
         session()?.let(::watch)
+        val wait = renewalSchedule.next(publication)
         report(target, publication)
-        val server = publication.server ?: run {
-            renewal = scope.launch {
-                delay(RENEWAL_RETRY_MS)
-                if (connection.activeProjectId == target.projectId) connect(target)
-            }
+        if (wait == null) {
+            if (publication.failures.isNotEmpty()) notify("Automatic MCP renewal has stopped. Reconnect after you resolve the reported error.", NotificationType.WARNING)
             return
         }
         renewal = scope.launch {
-            delay(Duration.between(Instant.now(), platform.mcpRenewalDue(server)).toMillis().coerceAtLeast(0))
+            delay(wait.toMillis())
             if (connection.activeProjectId == target.projectId) connect(target)
         }
     }
@@ -264,8 +273,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
         val target = identity ?: return
         if (connection.activeProjectId != target.projectId) return
         scope.launch {
-            val publication = withContext(Dispatchers.IO) { connection.connect(target.projectId) }
-            report(target, publication)
+            connect(target)
         }
     }
 
@@ -282,7 +290,6 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
 
     private companion object {
         const val CLOSE_TIMEOUT_MS = 10_000L
-        const val RENEWAL_RETRY_MS = 60_000L
         const val MISSING_LISTED = 10
     }
 }
@@ -373,8 +380,11 @@ class ActiveProjectStartup : ProjectActivity {
                 is AuthState.SignedIn -> if (auth.origin == identity.origin) {
                     try {
                         withContext(Dispatchers.IO) {
-                            val server = platform.mcpServer(identity.origin, identity.projectId)
-                            registerJunieProject(root, EnvironmentUtil.getValue("PATH"), server)
+                            var result = emptyList<String>()
+                            platform.publishMcp(identity.origin, identity.projectId, root, completeSetup = false) { server ->
+                                result = registerJunieProject(root, EnvironmentUtil.getValue("PATH"), server)
+                            }
+                            result
                         }
                     } catch (e: CancellationException) {
                         throw e

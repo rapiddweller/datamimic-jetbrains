@@ -4,9 +4,9 @@
 
 package com.rapiddweller.datamimic.core.mcp
 
+import java.time.Instant
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import java.time.Instant
 
 class AgentConnectionTest {
     private val events = mutableListOf<String>()
@@ -26,12 +26,78 @@ class AgentConnectionTest {
     private val connection = AgentConnection(
         activate = { events += "activate $it" },
         deactivate = { projectId, beforeLastDeactivate -> beforeLastDeactivate(); events += "deactivate $projectId" },
-        server = { id ->
+        server = { id, publish ->
             if (id in failingProjects) throw IllegalStateException("no token for $id")
-            McpServer(id, emptyMap(), Instant.EPOCH)
+            McpServer(id, emptyMap(), Instant.EPOCH).also(publish)
         },
         agents = { listOf(agent) },
     )
+
+    @Test
+    fun `renewal retries are bounded and permissions stop them`() {
+        val schedule = McpRenewalSchedule(java.time.Clock.fixed(Instant.EPOCH, java.time.ZoneOffset.UTC))
+        val failure = Publication(null, emptyList(), listOf("offline"), retryable = true)
+        val firstSetupWaits = (1..17).map { schedule.next(failure)!! }
+        assertEquals(java.time.Duration.ofMinutes(5), firstSetupWaits.first())
+        assertEquals(java.time.Duration.ofHours(4), firstSetupWaits.fold(java.time.Duration.ZERO) { a, b -> a.plus(b) })
+        assertEquals(null, schedule.next(failure))
+        val success = Publication(McpServer("url", emptyMap(), Instant.EPOCH.plusSeconds(86400)), emptyList(), emptyList())
+        assertEquals(java.time.Duration.ofHours(20), schedule.next(success))
+        val waits = (1..17).map { schedule.next(failure)!! }
+        assertEquals(java.time.Duration.ofHours(4), waits.fold(java.time.Duration.ZERO) { a, b -> a.plus(b) })
+        assertEquals(null, schedule.next(failure))
+        schedule.next(success)
+        assertEquals(java.time.Duration.ofMinutes(5), schedule.next(failure))
+        assertEquals(null, schedule.next(Publication(null, emptyList(), listOf("denied"))))
+        schedule.reset()
+        assertEquals(java.time.Duration.ofMinutes(5), schedule.next(failure))
+    }
+
+    @Test
+    fun `a failed configuration removal is reported and the other agents are still cleaned up`() {
+        fun namedAgent(name: String, fails: Boolean) = object : McpAgent {
+            override val displayName = name
+            override fun register(server: McpServer) = emptyList<String>()
+            override fun unregister() {
+                events += "unregister $name"
+                if (fails) throw java.io.IOException("permission denied")
+            }
+        }
+        val reported = mutableListOf<List<String>>()
+        val cleanupConnection = AgentConnection(
+            activate = {},
+            deactivate = { projectId, beforeLastDeactivate -> beforeLastDeactivate(); events += "deactivate $projectId" },
+            server = { id, publish -> McpServer(id, emptyMap(), Instant.EPOCH).also(publish) },
+            agents = { listOf(namedAgent("external", fails = false), namedAgent("Junie", fails = true)) },
+            cleanupFailed = { reported += it },
+        )
+        cleanupConnection.connect("A")
+
+        cleanupConnection.leave()
+        cleanupConnection.leave()
+
+        assertEquals(listOf("unregister Junie", "unregister external", "deactivate A"), events)
+        assertEquals(listOf(listOf("Junie: permission denied")), reported)
+        assertEquals(null, cleanupConnection.activeProjectId)
+    }
+
+    @Test
+    fun `one failing agent reports the others as connected and allows a bounded retry`() {
+        val failingAgent = object : McpAgent {
+            override val displayName = "Failing Agent"
+            override fun register(server: McpServer): List<String> = throw java.io.IOException("CLI busy")
+            override fun unregister() = Unit
+        }
+        val mixedConnection = AgentConnection({}, { _, beforeLastDeactivate -> beforeLastDeactivate() },
+            { id, publish -> McpServer(id, emptyMap(), Instant.EPOCH).also(publish) }, { listOf(agent, failingAgent) })
+
+        val publication = mixedConnection.connect("A")
+
+        assertEquals(null, publication.server)
+        assertEquals(listOf("Agent"), publication.connected)
+        assertEquals(listOf("Failing Agent: CLI busy"), publication.failures)
+        assertEquals(true, publication.retryable)
+    }
 
     @Test
     fun `the workspace is taken once, and connecting again only registers the agents again`() {
@@ -51,7 +117,7 @@ class AgentConnectionTest {
         val publication = connection.connect("A")
 
         assertEquals(emptyList<String>(), events)
-        assertEquals(listOf("Project token: no token for A"), publication.failures)
+        assertEquals(listOf("MCP setup: no token for A"), publication.failures)
     }
 
     @Test
@@ -67,7 +133,7 @@ class AgentConnectionTest {
         val noAgentConnection = AgentConnection(
             activate = { events += "activate $it" },
             deactivate = { _, _ -> },
-            server = { error("must not create a token") },
+            server = { _, _ -> error("must not create a token") },
             agents = { emptyList() },
         )
 
@@ -84,7 +150,7 @@ class AgentConnectionTest {
         val dynamicConnection = AgentConnection(
             activate = { events += "activate $it" },
             deactivate = { _, _ -> },
-            server = { if (mayCreateToken) McpServer(it, emptyMap(), Instant.EPOCH) else error("removed agents must not create a token") },
+            server = { id, publish -> if (mayCreateToken) McpServer(id, emptyMap(), Instant.EPOCH).also(publish) else error("removed agents must not create a token") },
             agents = { available },
         )
         dynamicConnection.connect("A")
@@ -104,7 +170,7 @@ class AgentConnectionTest {
             override fun register(server: McpServer) = listOf("project guidance overrides routing")
             override fun unregister() = Unit
         }
-        val warningConnection = AgentConnection({}, { _, beforeLastDeactivate -> beforeLastDeactivate() }, { McpServer(it, emptyMap(), Instant.EPOCH) }, { listOf(warningAgent) })
+        val warningConnection = AgentConnection({}, { _, beforeLastDeactivate -> beforeLastDeactivate() }, { id, publish -> McpServer(id, emptyMap(), Instant.EPOCH).also(publish) }, { listOf(warningAgent) })
 
         val publication = warningConnection.connect("A")
 
@@ -136,7 +202,7 @@ class AgentConnectionTest {
         val orderedConnection = AgentConnection(
             activate = {},
             deactivate = { _, beforeLastDeactivate -> beforeLastDeactivate() },
-            server = { McpServer(it, emptyMap(), Instant.EPOCH) },
+            server = { id, publish -> McpServer(id, emptyMap(), Instant.EPOCH).also(publish) },
             agents = { listOf(namedAgent("external"), namedAgent("local")) },
         )
         orderedConnection.connect("A")
@@ -152,7 +218,7 @@ class AgentConnectionTest {
         fun sharedConnection() = AgentConnection(
             activate = { windows++; events += "activate $it" },
             deactivate = { projectId, beforeLastDeactivate -> if (--windows == 0) beforeLastDeactivate(); events += "deactivate $projectId" },
-            server = { McpServer(it, emptyMap(), Instant.EPOCH) },
+            server = { id, publish -> McpServer(id, emptyMap(), Instant.EPOCH).also(publish) },
             agents = { listOf(agent) },
         )
         val first = sharedConnection()
