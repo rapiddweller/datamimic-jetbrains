@@ -50,8 +50,13 @@ class ProjectToken(val name: String, val secret: String, val expirationDate: Str
     val expiresAt: Instant get() = parsePlatformInstant(expirationDate)
 }
 
+/** [retired] holds replaced pending tokens. The plugin revokes them after all setup agents receive the replacement. */
 @Serializable
-private data class Credentials(val active: ProjectToken? = null, val pending: ProjectToken? = null)
+private data class Credentials(
+    val active: ProjectToken? = null,
+    val pending: ProjectToken? = null,
+    val retired: List<ProjectToken> = emptyList(),
+)
 
 interface McpCredentialStore {
     fun load(key: String): String?
@@ -135,7 +140,7 @@ class McpAccess(
             val now = clock.instant()
             val active = stored.active
             if (active != null && stored.pending == null && active.expiresAt.isAfter(now) && active.name !in metadata) {
-                store.save(key, json.encodeToString(Credentials.serializer(), Credentials()))
+                store.save(key, json.encodeToString(Credentials.serializer(), Credentials(retired = stored.retired)))
                 error("The MCP token was revoked. Reconnect to create a replacement.")
             }
             // WHY: a role change on the platform must not keep a token with the earlier role in use.
@@ -143,7 +148,9 @@ class McpAccess(
                 it.secret.isNotBlank() && it.role == role && it.expiresAt.isAfter(now.plus(MCP_RENEWAL_MARGIN)) &&
                     metadata[it.name]?.isAfter(now.plus(MCP_RENEWAL_MARGIN)) == true
             } ?: create(api, projectId, key, role, now).also {
-                try { store.save(key, json.encodeToString(Credentials.serializer(), stored.copy(pending = it))) }
+                // WHY: a replaced pending token can be live in an agent; keep it until the revocation below.
+                val retired = (stored.retired + listOfNotNull(stored.pending)).filter { old -> old.expiresAt.isAfter(now) }
+                try { store.save(key, json.encodeToString(Credentials.serializer(), stored.copy(pending = it, retired = retired))) }
                 catch (e: Exception) { revoke(api, projectId, it); throw e }
             }
             val server = McpServer("${origin.value}/api/v2/mcp/projects/${encode(projectId)}", mapOf(
@@ -159,7 +166,8 @@ class McpAccess(
                 warning("MCP is configured, but saving its credential state failed. The saved secret is retained.")
                 return@withLock server
             }
-            listOfNotNull(stored.active, stored.pending).filter { it.name != credential.name }.forEach { revoke(api, projectId, it) }
+            (listOfNotNull(stored.active, stored.pending) + stored.retired).filter { it.name != credential.name }
+                .distinctBy { it.name }.forEach { revoke(api, projectId, it) }
             server
         }
     }

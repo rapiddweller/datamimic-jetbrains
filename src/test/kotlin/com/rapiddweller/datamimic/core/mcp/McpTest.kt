@@ -252,6 +252,23 @@ class McpTest {
     }
 
     @Test
+    fun `a pending token replaced after a role change is revoked after a failed setup`() {
+        val junie = access.publish(platform.origin, "p1", "folder-a", completeSetup = false) {}
+        platform.tokenRoles = listOf("viewer")
+
+        assertThrows(McpAgentException::class.java) {
+            access.publish(platform.origin, "p1", "folder-a") { throw McpAgentException("agent failed") }
+        }
+        assertTrue("the editor token stays until the replacement reaches every agent",
+            platform.projectTokens.values.any { "Bearer ${it.first}" == junie.headers["Authorization"] })
+        val replaced = access.server(platform.origin, "p1")
+
+        assertEquals(1, platform.projectTokens.size)
+        assertEquals(replaced.headers["Authorization"], "Bearer ${platform.projectTokens.values.single().first}")
+        assertFalse(secrets.values.any { it.contains("\"retired\":[{") })
+    }
+
+    @Test
     fun `a stored secret without a role is not reused`() {
         val first = access.server(platform.origin, "p1")
         secrets.replaceAll { _, value -> value.replace(",\"role\":\"editor\"", "") }
@@ -529,6 +546,32 @@ class McpTest {
 
         assertTrue(error.message!!.contains("was changed after the plugin wrote it"))
         assertTrue(config.readText().contains("Bearer token"))
+    }
+
+    @Test
+    fun `junie reports its token after a user moved it into another field`() {
+        val projectDir = temp.newFolder("moved-token-junie")
+        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        agent.register(server("https://dm.example/mcp"))
+        File(projectDir, JunieAgent.CONFIG_PATH).writeText("""{"mcpServers":{"copy":{"env":{"MCP_TOKEN":"token"}}}}""")
+
+        assertThrows(McpAgentException::class.java) { agent.unregister() }
+    }
+
+    @Test
+    fun `junie reports its token when the config cannot be checked`() {
+        assumeFalse(isWindows())
+        val projectDir = temp.newFolder("hidden-junie")
+        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        agent.register(server("https://dm.example/mcp"))
+        val mcpDirectory = File(projectDir, ".junie/mcp")
+        assumeTrue("the file system enforces permissions", mcpDirectory.setExecutable(false, false))
+        try {
+            assumeFalse("permissions do not stop this user", Files.isReadable(mcpDirectory.toPath().resolve("mcp.json")))
+            assertThrows(McpAgentException::class.java) { agent.unregister() }
+        } finally {
+            mcpDirectory.setExecutable(true, false)
+        }
     }
 
     @Test

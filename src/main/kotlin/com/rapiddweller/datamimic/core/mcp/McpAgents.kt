@@ -366,14 +366,17 @@ private class ProjectMcpConfig(
         }
     }
 
-    /** Whether [configFile] still contains the token of [server]. An unreadable file counts as yes. */
+    /** Whether [configFile] still contains the token of [server], in any form. A file that cannot be checked counts as yes. */
     private fun containsSecret(server: McpServer): Boolean {
-        val secret = server.headers["Authorization"] ?: return false
-        if (!Files.exists(configFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+        val token = server.headers["Authorization"]?.removePrefix("Bearer ")?.takeIf { it.isNotBlank() } ?: return false
+        // WHY: notExists, because exists is also false when the file system cannot tell, e.g. without permission.
+        if (Files.notExists(configFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
         // WHY: never read through a symbolic link; its target can be any file.
         if (pathHasSymbolicLink()) return true
-        // WHY: the quotes stop a match on a longer secret with the same beginning.
-        return runCatching { configFile.readText().contains("\"$secret\"") }.getOrDefault(true)
+        // WHY: a text search also finds the token after a user moved it, e.g. into "env", or in malformed JSON.
+        // The boundaries stop a match inside a longer token.
+        val pattern = Regex("(?<![A-Za-z0-9._~+/=-])${Regex.escape(token)}(?![A-Za-z0-9._~+/=-])")
+        return runCatching { pattern.containsMatchIn(configFile.readText()) }.getOrDefault(true)
     }
 
     private fun entry(server: McpServer) = buildJsonObject {
