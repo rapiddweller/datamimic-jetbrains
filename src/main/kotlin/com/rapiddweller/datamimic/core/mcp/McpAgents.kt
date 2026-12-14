@@ -369,7 +369,9 @@ private class ProjectMcpConfig(
     /** Whether [configFile] still contains the token of [server]. An unreadable file counts as yes. */
     private fun containsSecret(server: McpServer): Boolean {
         val secret = server.headers["Authorization"] ?: return false
-        if (!Files.exists(configFile)) return false
+        if (!Files.exists(configFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return false
+        // WHY: never read through a symbolic link; its target can be any file.
+        if (pathHasSymbolicLink()) return true
         // WHY: the quotes stop a match on a longer secret with the same beginning.
         return runCatching { configFile.readText().contains("\"$secret\"") }.getOrDefault(true)
     }

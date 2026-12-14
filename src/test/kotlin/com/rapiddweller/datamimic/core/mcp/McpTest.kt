@@ -545,6 +545,17 @@ class McpTest {
 
         assertTrue(error.message!!.contains("symbolic link"))
         assertTrue(File(projectDir, JunieAgent.CONFIG_PATH).readText().contains("Bearer token"))
+
+        val linkedConfigProject = temp.newFolder("config-linked-later-junie")
+        val linkedAgent = JunieAgent(linkedConfigProject.toPath(), GitIgnore(linkedConfigProject.toPath(), git = null))
+        linkedAgent.register(server("https://dm.example/mcp"))
+        val sentinel = temp.newFile("external-config.json").apply { writeText("user target\n") }
+        val config = linkedConfigProject.toPath().resolve(JunieAgent.CONFIG_PATH)
+        Files.delete(config)
+        Files.createSymbolicLink(config, sentinel.toPath())
+
+        assertThrows(McpAgentException::class.java) { linkedAgent.unregister() }
+        assertEquals("user target\n", sentinel.readText())
     }
 
     @Test
