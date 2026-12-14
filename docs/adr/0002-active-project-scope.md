@@ -34,6 +34,7 @@ flowchart LR
   An empty role list stops setup. A missing local secret requires a replacement.
   The plugin stores the role of each secret. It reuses a secret only when that role is equal to the current role.
   A different role, or a secret without a role, requires a replacement.
+  A replaced pending secret stays in the storage as retired. The plugin revokes it with the previous token.
   Renewal starts four hours before expiry. A file lock serializes credential storage and publication for each setup.
   The plugin saves the new secret before publication. It revokes the previous token only after all setup agents receive the replacement.
   Junie preparation retains both secrets until the complete setup succeeds.

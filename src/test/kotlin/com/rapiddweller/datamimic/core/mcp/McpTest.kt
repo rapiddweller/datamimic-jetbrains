@@ -531,7 +531,7 @@ class McpTest {
         assertThrows(McpAgentException::class.java) { agent.register(server("https://dm.example/mcp")) }
         val error = assertThrows("the file still holds the agent's secret", McpAgentException::class.java) { agent.unregister() }
 
-        assertTrue(error.message!!.contains("did not remove"))
+        assertTrue(error.message!!.contains("still contains the project token"))
         assertTrue(config.exists())
     }
 
@@ -544,7 +544,7 @@ class McpTest {
 
         val error = assertThrows(McpAgentException::class.java) { agent.unregister() }
 
-        assertTrue(error.message!!.contains("was changed after the plugin wrote it"))
+        assertTrue(error.message!!.endsWith("still contains the project token."))
         assertTrue(config.readText().contains("Bearer token"))
     }
 

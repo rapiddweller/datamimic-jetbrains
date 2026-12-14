@@ -362,7 +362,7 @@ private class ProjectMcpConfig(
             }
         }
         if (containsSecret(server)) {
-            throw McpAgentException("${reason ?: "$configPath was changed after the plugin wrote it"}, so the plugin did not remove its entry.")
+            throw McpAgentException("$configPath still contains the project token" + (reason?.let { " because $it" } ?: "") + ".")
         }
     }
 
