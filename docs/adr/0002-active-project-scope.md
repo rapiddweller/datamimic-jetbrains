@@ -32,10 +32,13 @@ flowchart LR
   the session cookie ([ADR 0001](0001-platform-session-auth.md)). PasswordSafe stores credentials by IDE product, platform, account, project, and local setup folder.
   GET responses contain metadata only. Creation sends the highest role allowed by `assignable_token_roles`.
   An empty role list stops setup. A missing local secret requires a replacement.
+  The plugin stores the role of each secret. It reuses a secret only when that role is equal to the current role.
+  A different role, or a secret without a role, requires a replacement.
   Renewal starts four hours before expiry. A file lock serializes credential storage and publication for each setup.
   The plugin saves the new secret before publication. It revokes the previous token only after all setup agents receive the replacement.
   Junie preparation retains both secrets until the complete setup succeeds.
   Disconnect removes agent configuration and retains the credential for restart.
+  When a configuration file still contains the secret after disconnect, the plugin tells the user to remove it.
   Transient failures retry at most 17 times: 5 minutes, 10 minutes, then 15 minutes per retry.
   The first setup also retries. A success starts a new series of retries.
   An agent registration failure counts as transient. The other agents stay connected.

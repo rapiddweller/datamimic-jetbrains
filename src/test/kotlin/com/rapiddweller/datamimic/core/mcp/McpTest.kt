@@ -237,6 +237,33 @@ class McpTest {
     }
 
     @Test
+    fun `a role change replaces the token and retires the one with the earlier role`() {
+        val first = access.server(platform.origin, "p1")
+        platform.tokenRoles = listOf("viewer", "runner")
+
+        val replaced = access.server(platform.origin, "p1")
+
+        assertNotEquals(first.headers["Authorization"], replaced.headers["Authorization"])
+        assertEquals(2, platform.tokenCreateCalls)
+        assertEquals(listOf("runner"), platform.tokenCreateRoles.drop(1))
+        assertEquals(1, platform.projectTokens.size)
+        assertFalse(platform.projectTokens.values.any { "Bearer ${it.first}" == first.headers["Authorization"] })
+        assertEquals(replaced.headers, access.server(platform.origin, "p1").headers)
+    }
+
+    @Test
+    fun `a stored secret without a role is not reused`() {
+        val first = access.server(platform.origin, "p1")
+        secrets.replaceAll { _, value -> value.replace(",\"role\":\"editor\"", "") }
+        assertFalse(secrets.values.any { it.contains("\"role\"") })
+
+        val replaced = access.server(platform.origin, "p1")
+
+        assertNotEquals(first.headers["Authorization"], replaced.headers["Authorization"])
+        assertEquals(2, platform.tokenCreateCalls)
+    }
+
+    @Test
     fun `lock contention has a distinct retryable timeout`() {
         access.server(platform.origin, "p1")
         val key = secrets.keys.single()
@@ -485,9 +512,58 @@ class McpTest {
         val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
 
         assertThrows(McpAgentException::class.java) { agent.register(server("https://dm.example/mcp")) }
-        agent.unregister()
+        val error = assertThrows("the file still holds the agent's secret", McpAgentException::class.java) { agent.unregister() }
 
+        assertTrue(error.message!!.contains("did not remove"))
         assertTrue(config.exists())
+    }
+
+    @Test
+    fun `junie reports its secret when a changed config keeps it`() {
+        val projectDir = temp.newFolder("changed-junie")
+        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        agent.register(server("https://dm.example/mcp"))
+        val config = File(projectDir, JunieAgent.CONFIG_PATH).apply { appendText("\n// user note") }
+
+        val error = assertThrows(McpAgentException::class.java) { agent.unregister() }
+
+        assertTrue(error.message!!.contains("was changed after the plugin wrote it"))
+        assertTrue(config.readText().contains("Bearer token"))
+    }
+
+    @Test
+    fun `junie reports its secret when the config path becomes a symbolic link`() {
+        assumeFalse(isWindows())
+        val projectDir = temp.newFolder("linked-later-junie")
+        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        agent.register(server("https://dm.example/mcp"))
+        val tempDirectory = projectDir.toPath().resolve(JunieAgent.CONFIG_TEMP_DIR)
+        Files.deleteIfExists(tempDirectory)
+        Files.createSymbolicLink(tempDirectory, temp.newFolder("external-temp").toPath())
+
+        val error = assertThrows(McpAgentException::class.java) { agent.unregister() }
+
+        assertTrue(error.message!!.contains("symbolic link"))
+        assertTrue(File(projectDir, JunieAgent.CONFIG_PATH).readText().contains("Bearer token"))
+    }
+
+    @Test
+    fun `junie reports its secret when Git starts to track the config`() {
+        assumeFalse(isWindows())
+        val projectDir = temp.newFolder("tracked-later").apply {
+            File(this, ".git").mkdirs()
+            File(this, ".git/HEAD").writeText("ref: refs/heads/main\n")
+        }
+        val tracked = File(temp.newFolder(), "tracked")
+        val git = script("git", "test -f '${tracked.path}'")
+        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath()))
+        agent.register(server("https://dm.example/mcp"))
+        tracked.writeText("")
+
+        val error = assertThrows(McpAgentException::class.java) { agent.unregister() }
+
+        assertTrue(error.message!!.contains("tracked by Git"))
+        assertTrue(File(projectDir, JunieAgent.CONFIG_PATH).readText().contains("Bearer token"))
     }
 
     @Test

@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+- Replace the MCP token when the project role changes. Before, the plugin continued to publish a token with the earlier role until the token was near its expiry. A secret that an earlier version stored has no role, so the plugin replaces it once.
+- Tell the user when a disconnect leaves a token in an agent configuration. This occurs when the file is a symbolic link, when Git tracks it, or when it changed after the plugin wrote it. Before, the plugin kept the file without a message. The same message now also shows when the cleanup after a failed project open fails.
+
 ## [0.7.0]
 
 Make models from files, migrate GWA and AMA files, and work with nested artifacts, task comments and the Operate API.

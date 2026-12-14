@@ -342,13 +342,36 @@ private class ProjectMcpConfig(
         return warnings
     }
 
+    /**
+     * Removes the exact entry that this instance wrote. Throws when the file still contains its secret afterwards,
+     * because disconnect does not revoke the token.
+     */
     fun unregister() {
-        if (pathHasSymbolicLink() || git.isTracked(configPath)) return
         val server = managedServer ?: return
-        val servers = runCatching(::readServers).getOrNull() ?: return
-        if (!isExactManagedEntry(servers[MCP_SERVER_NAME] ?: return, server)) return
-        writeServers(servers - MCP_SERVER_NAME)
-        filesChanged()
+        val reason = when {
+            pathHasSymbolicLink() -> "$configPath or its parent is a symbolic link"
+            git.isTracked(configPath) -> "$configPath is tracked by Git"
+            else -> null
+        }
+        if (reason == null) {
+            val servers = runCatching(::readServers).getOrNull()
+            val entry = servers?.get(MCP_SERVER_NAME)
+            if (servers != null && entry != null && isExactManagedEntry(entry, server)) {
+                writeServers(servers - MCP_SERVER_NAME)
+                filesChanged()
+            }
+        }
+        if (containsSecret(server)) {
+            throw McpAgentException("${reason ?: "$configPath was changed after the plugin wrote it"}, so the plugin did not remove its entry.")
+        }
+    }
+
+    /** Whether [configFile] still contains the token of [server]. An unreadable file counts as yes. */
+    private fun containsSecret(server: McpServer): Boolean {
+        val secret = server.headers["Authorization"] ?: return false
+        if (!Files.exists(configFile)) return false
+        // WHY: the quotes stop a match on a longer secret with the same beginning.
+        return runCatching { configFile.readText().contains("\"$secret\"") }.getOrDefault(true)
     }
 
     private fun entry(server: McpServer) = buildJsonObject {

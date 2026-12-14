@@ -44,8 +44,9 @@ private data class TokenCreated(val name: String, val token: String, @SerialName
 @Serializable
 private data class TokenAccess(@SerialName("assignable_token_roles") val roles: List<String>)
 
+/** [role] is the role that the plugin sent at creation. It is null for a secret that an earlier version stored. */
 @Serializable
-class ProjectToken(val name: String, val secret: String, val expirationDate: String) {
+class ProjectToken(val name: String, val secret: String, val expirationDate: String, val role: String? = null) {
     val expiresAt: Instant get() = parsePlatformInstant(expirationDate)
 }
 
@@ -98,7 +99,7 @@ class ProjectTokensApi(private val http: PlatformHttp) {
         }
         val created = json.decodeFromString<TokenCreated>(http.postJson(base(projectId), body.toString()))
         require(created.token.isNotBlank()) { "The platform returned an empty token secret." }
-        return ProjectToken(created.name, created.token, created.expirationDate)
+        return ProjectToken(created.name, created.token, created.expirationDate, role)
     }
     fun delete(projectId: String, name: String) {
         try { http.send(HttpMethod.DELETE, "${base(projectId)}/${encodePath(name)}") }
@@ -137,8 +138,9 @@ class McpAccess(
                 store.save(key, json.encodeToString(Credentials.serializer(), Credentials()))
                 error("The MCP token was revoked. Reconnect to create a replacement.")
             }
+            // WHY: a role change on the platform must not keep a token with the earlier role in use.
             val credential = listOfNotNull(stored.pending, active).firstOrNull {
-                it.secret.isNotBlank() && it.expiresAt.isAfter(now.plus(MCP_RENEWAL_MARGIN)) &&
+                it.secret.isNotBlank() && it.role == role && it.expiresAt.isAfter(now.plus(MCP_RENEWAL_MARGIN)) &&
                     metadata[it.name]?.isAfter(now.plus(MCP_RENEWAL_MARGIN)) == true
             } ?: create(api, projectId, key, role, now).also {
                 try { store.save(key, json.encodeToString(Credentials.serializer(), stored.copy(pending = it))) }

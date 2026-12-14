@@ -163,6 +163,8 @@ class FakePlatform : AutoCloseable {
     var tokenRoles = listOf("viewer", "runner", "editor")
     var tokenConflicts = 0
     var tokenCreateCalls = 0
+    /** The role of each create request, in order. */
+    val tokenCreateRoles = mutableListOf<String?>()
     var accountId = 7
 
     /** Whether the project has its hosted language server turned on. */
@@ -492,6 +494,7 @@ class FakePlatform : AutoCloseable {
                     val requested = Regex(""""name":"([^"]+)"""").find(body)!!.groupValues[1]
                     tokenCreateCalls++
                     val role = Regex("\"role\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    tokenCreateRoles += role
                     if (role == null) return@authenticated exchange.error(422, "VALIDATION_ERROR", "role is required")
                     if (role !in tokenRoles) return@authenticated exchange.error(403, "TOKEN_ROLE_NOT_ALLOWED", "role is not allowed")
                     if (requested in projectTokens || tokenConflicts-- > 0) return@authenticated exchange.error(409, "TOKEN_NAME_CONFLICT", "Token name exists")

@@ -5,6 +5,8 @@
 package com.rapiddweller.datamimic.ide
 
 import com.intellij.ide.impl.OpenProjectTask
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.ide.impl.ProjectUtil
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -154,7 +156,16 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
         if (workspacePrepared && !projectOpened) withContext(NonCancellable + Dispatchers.IO) {
             junieServer?.let { server ->
                 runCatching { unregisterJunieProject(checkNotNull(root), EnvironmentUtil.getValue("PATH"), server) }
-                    .onFailure { LOG.warn("Cleaning Junie after failed open of ${target.id} failed", it) }
+                    .onFailure {
+                        LOG.warn("Cleaning Junie after failed open of ${target.id} failed", it)
+                        // WHY: the token stays valid until it expires, so the user must know where it is.
+                        NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP).createNotification(
+                            "DATAMIMIC could not remove the Junie MCP configuration in $root. " +
+                                "It can still contain a project token until it expires. Remove it manually:\n" +
+                                (it.message ?: it.javaClass.simpleName),
+                            NotificationType.WARNING,
+                        ).notify(project)
+                    }
             }
             runCatching { platform.abandonUnopenedWorkspace(target.id)?.await() }
                 .onFailure { LOG.warn("Cleaning workspace after failed open of ${target.id} failed", it) }
