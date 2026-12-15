@@ -66,8 +66,8 @@ Behavior:
 
 1. The file types come from `GET /workspace/templates`. The plugin keeps no list of types.
 2. `createOnPlatform` posts to `files/from-template` with `If-None-Match: *`. Then `pullCreated` calls `refreshTree()`
-   and `sync.syncNow()` and resolves the local path, and the action opens the file. The plugin never writes the file
-   locally.
+   and `WorkspaceSession.syncNow()` and resolves the local path, and the action opens the file. The plugin never writes
+   the file locally.
 3. The result reports two steps: "created on the platform" and "pulled to the local folder". If the pull fails or is
    late, the user sees a notice and not a failure. A retry meets HTTP 412.
 4. The platform owns the name rules. The dialog checks only "not blank" and "no slash". It shows the `detail` text of a

@@ -21,7 +21,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /** What one sync pass does with a path whose local file, platform file and base disagree. */
 enum class SyncStep {
@@ -81,7 +80,7 @@ private fun step(base: FileBase?, localSha: String?, remoteEtag: String?, readOn
  * changed on both sides becomes a conflict the user resolves. Only deletes and moves the user makes in the IDE reach
  * the platform; a file that disappears any other way is reported, never deleted there.
  */
-class ProjectSync(
+internal class ProjectSync(
     private val folder: ProjectFolder,
     private val projectId: String,
     private val api: WorkspaceApi,
@@ -100,7 +99,8 @@ class ProjectSync(
     // WHY: one change at a time, so a download and an upload of the same file can never interleave.
     private val mutex = Mutex()
     private val passRequested = AtomicBoolean(false)
-    private val pendingLocalChanges = AtomicInteger()
+    /** Local changes that wait for their upload to start: path → number of waiting changes. */
+    private val pendingLocalChanges = ConcurrentHashMap<String, Int>()
 
     /** Paths the user is deleting or moving in the IDE; a pass must not mistake them for changes made elsewhere. */
     private val intents = ConcurrentHashMap.newKeySet<String>()
@@ -112,9 +112,27 @@ class ProjectSync(
     @Volatile
     private var unsyncable: Set<String> = emptySet()
 
+    /** The steps that failed in the last pass: path → error message. */
+    @Volatile
+    private var failed: Map<String, String> = emptyMap()
+
     fun isConflict(path: String): Boolean = path in conflicts
 
-    fun conflicts(): Set<String> = conflicts.toSet()
+    /**
+     * Every file whose local state is not on the platform, one issue for each path. A path with more than one reason
+     * gets the most urgent kind: conflict, unconfirmed upload, missing locally, failed, not syncable.
+     */
+    fun issues(): List<SyncIssue> {
+        val issues = linkedMapOf<String, SyncIssue>()
+        fun add(issue: SyncIssue) = issues.putIfAbsent(issue.path, issue)
+        conflicts.sorted().forEach { add(SyncIssue.Conflict(it)) }
+        // WHY: a change that waits for the mutex is not in the saver yet, but its file is not on the platform either.
+        (saver.unconfirmedPaths() + pendingLocalChanges.keys).sorted().forEach { add(SyncIssue.UnconfirmedUpload(it)) }
+        missing.sorted().forEach { add(SyncIssue.MissingLocally(it)) }
+        failed.toSortedMap().forEach { (path, message) -> add(SyncIssue.Failed(path, message)) }
+        unsyncable.sorted().forEach { add(SyncIssue.NotSyncable(it)) }
+        return issues.values.toList()
+    }
 
     /** Compares everything soon; requests while a pass is waiting are merged into it. */
     fun requestSync() {
@@ -140,29 +158,29 @@ class ProjectSync(
     /** The IDE saved [path], or something else wrote it: uploads it unless it is what the platform already has. */
     fun localChanged(path: String) {
         if (!accepting()) return
-        pendingLocalChanges.incrementAndGet()
+        pendingLocalChanges.merge(path, 1, Int::plus)
         scope.launch(Dispatchers.IO) {
-            try {
-                mutex.withLock {
-                    if (path in conflicts || isIntended(path) || isReadOnly(path)) return@withLock
-                    val file = folder.resolve(path) ?: return@withLock
-                    val bytes = runCatching { Files.readAllBytes(file) }.getOrNull() ?: return@withLock
-                    if (bases.get(path)?.sha256 == sha256(bytes)) return@withLock
-                    saver.save(path, bytes)
-                }
-            } finally {
-                pendingLocalChanges.decrementAndGet()
+            mutex.withLock {
+                if (path in conflicts || isIntended(path) || isReadOnly(path)) return@withLock
+                val file = folder.resolve(path) ?: return@withLock
+                val bytes = runCatching { Files.readAllBytes(file) }.getOrNull() ?: return@withLock
+                if (bases.get(path)?.sha256 == sha256(bytes)) return@withLock
+                saver.save(path, bytes)
             }
+        }.invokeOnCompletion {
+            // WHY: this also runs when the session closed before the job started, so no path stays pending.
+            pendingLocalChanges.computeIfPresent(path) { _, count -> if (count == 1) null else count - 1 }
         }
     }
 
-    /** Returns once every local change reported so far is uploaded or has failed. */
+    /** Returns once every local change reported so far is uploaded or has failed, or when the session closes. */
     suspend fun awaitUploads() {
-        while (pendingLocalChanges.get() > 0 || saver.isUploading()) delay(100)
+        // WHY: the caller waits in its own coroutine, so the end of the session does not cancel this loop.
+        while (accepting() && (pendingLocalChanges.isNotEmpty() || saver.isUploading())) delay(100)
     }
 
     /** The user created a folder in the IDE. */
-    fun directoryCreated(path: String) = change("Could not create the folder $path on the platform") {
+    fun directoryCreated(path: String) = change(path, "Could not create the folder $path on the platform") {
         if (tree().entries.none { isAtOrUnder(it.path, path) }) api.createDirectory(DocumentRef(projectId, path))
     }
 
@@ -174,7 +192,7 @@ class ProjectSync(
     fun deleted(path: String) {
         if (!accepting()) return
         intents += path
-        change("Could not delete $path on the platform", after = { intents -= path }, undo = { restore(bases.all().keys.filter { isAtOrUnder(it, path) }) }) {
+        change(path, "Could not delete $path on the platform", after = { intents -= path }, undo = { restore(bases.all().keys.filter { isAtOrUnder(it, path) }) }) {
             val remote = reloadTree().entries.filter { isAtOrUnder(it.path, path) }
             val files = remote.filter { it.kind == EntryKind.FILE }
             if (files.size > BULK_DELETE_LIMIT) return@change
@@ -207,7 +225,7 @@ class ProjectSync(
                 editor.filesChanged(listOf(source, target))
             }
         }
-        change("Could not move $from on the platform, so it keeps its old name", after = { intents -= from; intents -= to }, undo = undo) {
+        change(from, "Could not move $from on the platform, so it keeps its old name", after = { intents -= from; intents -= to }, undo = undo) {
             releaseUploads(bases.all().keys.filter { isAtOrUnder(it, from) })
             val base = bases.get(from)
             if (base != null) {
@@ -291,7 +309,7 @@ class ProjectSync(
         val local = folder.localFiles().mapValues { sha256(Files.readAllBytes(it.value)) }
         val steps = reconcile(bases.all(), local, remote.mapValues { it.value.etag!! }, remote.filterValues(TreeEntry::isReadOnlyHere).keys)
         val touched = mutableListOf<Path>()
-        val failures = mutableListOf<String>()
+        val failures = mutableListOf<SyncIssue.Failed>()
         val nowMissing = mutableSetOf<String>()
         for ((path, step) in steps) {
             currentCoroutineContext().ensureActive()
@@ -316,7 +334,7 @@ class ProjectSync(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failures += "$path: ${e.message ?: e.javaClass.simpleName}"
+                failures += SyncIssue.Failed(path, e.message ?: e.javaClass.simpleName)
             }
         }
         if (touched.isNotEmpty()) {
@@ -327,7 +345,8 @@ class ProjectSync(
             missing = nowMissing
             onUpdate(WorkspaceUpdate.MissingLocally(nowMissing))
         }
-        if (failures.isNotEmpty()) onUpdate(WorkspaceUpdate.SyncProblem("Could not sync:\n" + failures.joinToString("\n")))
+        failed = failures.associate { it.path to it.message }
+        if (failures.isNotEmpty()) onUpdate(WorkspaceUpdate.SyncProblem("Could not sync", failures))
     }
 
     /** Platform files that can live in the folder, by path. */
@@ -340,7 +359,12 @@ class ProjectSync(
         if (skipped != unsyncable) {
             unsyncable = skipped
             if (skipped.isNotEmpty()) {
-                onUpdate(WorkspaceUpdate.SyncProblem("Not synced, because the names clash on this computer or are not valid file names:\n" + skipped.sorted().joinToString("\n")))
+                onUpdate(
+                    WorkspaceUpdate.SyncProblem(
+                        "Not synced, because the names clash on this computer or are not valid file names",
+                        skipped.sorted().map(SyncIssue::NotSyncable),
+                    ),
+                )
             }
         }
         return files.filter { it.path !in skipped }.associateBy { it.path }
@@ -436,10 +460,10 @@ class ProjectSync(
     }
 
     /**
-     * Runs a structural change the user made in the IDE, one at a time with syncing. [after] ends the change's hold on
-     * its paths; [undo] then puts the local files back when the platform refused the change.
+     * Runs a structural change of [path] that the user made in the IDE, one at a time with syncing. [after] ends the
+     * change's hold on its paths; [undo] then puts the local files back when the platform refused the change.
      */
-    private fun change(failure: String, after: () -> Unit = {}, undo: suspend () -> Unit = {}, block: suspend () -> Unit) {
+    private fun change(path: String, failure: String, after: () -> Unit = {}, undo: suspend () -> Unit = {}, block: suspend () -> Unit) {
         if (!accepting()) return
         scope.launch(Dispatchers.IO) {
             mutex.withLock {
@@ -469,7 +493,8 @@ class ProjectSync(
                     } catch (_: Exception) {
                         // Report the platform failure even when restoring the local file also fails.
                     }
-                    onUpdate(WorkspaceUpdate.SyncProblem("$failure: ${error.message ?: error.javaClass.simpleName}"))
+                    val issue = SyncIssue.Failed(path, error.message ?: error.javaClass.simpleName)
+                    onUpdate(WorkspaceUpdate.SyncProblem(failure, listOf(issue), pathInSummary = true))
                 }
             }
             requestSync()

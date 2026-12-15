@@ -198,7 +198,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
             "They are still on the platform:\n$listed",
             NotificationType.WARNING,
         ).addAction(
-            NotificationAction.createSimpleExpiring("Restore") { scope.launch { runSafely { session.sync.restoreMissing(paths) } } },
+            NotificationAction.createSimpleExpiring("Restore") { scope.launch { runSafely { session.restoreMissing(paths) } } },
         ).addAction(
             NotificationAction.createSimpleExpiring("Delete on platform…") { deleteMissing(session, paths) },
         ).also { it.notify(project) }
@@ -213,7 +213,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
             Messages.getCancelButton(),
             Messages.getWarningIcon(),
         ) == Messages.OK
-        if (confirmed) scope.launch { runSafely { session.sync.deleteMissing(paths) } }
+        if (confirmed) scope.launch { runSafely { session.deleteMissing(paths) } }
     }
 
     private suspend fun runSafely(block: suspend () -> Unit) {

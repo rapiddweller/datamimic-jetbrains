@@ -210,7 +210,7 @@ class ProjectFolder(root: Path) {
  * platform changes, and the ETag every upload is fenced with. Kept on disk, so edits made while the IDE was closed are
  * found on the next start.
  */
-class FileBases(private val folder: ProjectFolder) {
+internal class FileBases(private val folder: ProjectFolder) {
     private val bases: MutableMap<String, FileBase> = load()
 
     @Synchronized

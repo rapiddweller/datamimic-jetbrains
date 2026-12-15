@@ -38,7 +38,7 @@ sealed interface UploadState {
  * create for a file the platform does not have yet. The newest bytes stay here until the platform confirmed them; a
  * failed upload keeps them for retry, never drops them silently.
  */
-class FileSaver(
+internal class FileSaver(
     private val projectId: String,
     private val api: WorkspaceApi,
     private val locks: LockService,

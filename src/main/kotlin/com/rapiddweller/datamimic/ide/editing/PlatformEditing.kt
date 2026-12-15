@@ -36,6 +36,7 @@ import com.rapiddweller.datamimic.core.workspace.FileNotice
 import com.rapiddweller.datamimic.core.workspace.OwnerRelation
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.StreamState
+import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.core.workspace.UploadFailure
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import com.rapiddweller.datamimic.core.workspace.WriteAccess
@@ -46,17 +47,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.file.Path
 import java.util.function.Function
 import javax.swing.JComponent
+import kotlin.time.Duration.Companion.milliseconds
 
 /** What the editor banners of one IDE window offer for synced files. */
 @Service(Service.Level.PROJECT)
 class PlatformEditors(private val project: Project, private val scope: CoroutineScope) {
     /** Replaces the local file, and any unsaved text in its editor, with the platform's version. */
     fun usePlatformVersion(file: VirtualFile, synced: SyncedFile) = resolve("Could Not Load the Platform Version") {
-        synced.session.sync.usePlatformVersion(synced.path)
+        synced.session.usePlatformVersion(synced.path)
         withContext(Dispatchers.EDT) {
             // WHY: the refresh must see the new bytes before the editor drops its unsaved text and reads them.
             file.refresh(false, false)
@@ -64,7 +65,7 @@ class PlatformEditors(private val project: Project, private val scope: Coroutine
         }
     }
 
-    fun keepLocalVersion(synced: SyncedFile) = resolve("Could Not Keep Your Version") { synced.session.sync.keepLocalVersion(synced.path) }
+    fun keepLocalVersion(synced: SyncedFile) = resolve("Could Not Keep Your Version") { synced.session.keepLocalVersion(synced.path) }
 
     fun takeOver(file: VirtualFile, synced: SyncedFile, notice: FileNotice.LockedBy) {
         val confirmed = Messages.showOkCancelDialog(
@@ -80,7 +81,7 @@ class PlatformEditors(private val project: Project, private val scope: Coroutine
         resolve("Take Over Failed") {
             synced.session.takeOver(synced.path, notice.generation)
             // WHY: the other client may have saved in between; the sync brings that version unless there are local edits.
-            synced.session.sync.requestSync()
+            synced.session.requestSync()
         }
     }
 
@@ -130,7 +131,7 @@ class FolderChangeListener : BulkFileListener {
         for (event in events) {
             if (event.fileSystem !is LocalFileSystem) continue
             when (event) {
-                is VFileContentChangeEvent -> platform.synced(event.path)?.let { it.session.sync.localChanged(it.path) }
+                is VFileContentChangeEvent -> platform.synced(event.path)?.let { it.session.localChanged(it.path) }
                 is VFileCreateEvent -> platform.synced(event.path)?.let { created(it, event.isDirectory, event.isFromRefresh) }
                 is VFileCopyEvent -> platform.synced("${event.newParent.path}/${event.newChildName}")?.let {
                     created(it, event.file.isDirectory, event.isFromRefresh)
@@ -145,21 +146,21 @@ class FolderChangeListener : BulkFileListener {
     }
 
     private fun created(target: SyncedFile, isDirectory: Boolean, fromRefresh: Boolean) = when {
-        !isDirectory -> target.session.sync.localChanged(target.path)
+        !isDirectory -> target.session.localChanged(target.path)
         // WHY: a folder that appeared on disk may already hold files the IDE has not listed yet; a pass finds them.
-        fromRefresh -> target.session.sync.requestSync()
-        else -> target.session.sync.directoryCreated(target.path)
+        fromRefresh -> target.session.requestSync()
+        else -> target.session.directoryCreated(target.path)
     }
 
     private fun deleted(target: SyncedFile, fromRefresh: Boolean) =
-        if (fromRefresh) target.session.sync.requestSync() else target.session.sync.deleted(target.path)
+        if (fromRefresh) target.session.requestSync() else target.session.deleted(target.path)
 
     private fun moved(platform: DatamimicPlatform, oldPath: String, newPath: String, isDirectory: Boolean, fromRefresh: Boolean) {
         val from = platform.synced(oldPath)
         val to = platform.synced(newPath)
         when {
-            fromRefresh -> listOfNotNull(from, to).forEach { it.session.sync.requestSync() }
-            from != null && to != null && from.session === to.session -> from.session.sync.moved(from.path, to.path)
+            fromRefresh -> listOfNotNull(from, to).forEach { it.session.requestSync() }
+            from != null && to != null && from.session === to.session -> from.session.moved(from.path, to.path)
             else -> {
                 from?.let { deleted(it, fromRefresh = false) }
                 to?.let { created(it, isDirectory, fromRefresh = false) }
@@ -179,11 +180,11 @@ class PlatformWritingAccess : WritingAccessProvider() {
     // WHY: the ETag fences every upload, so editing without a known lock state (offline, connecting) cannot overwrite anyone.
     private fun mayWrite(file: VirtualFile): Boolean {
         val synced = serviceIfCreated<DatamimicPlatform>()?.syncedFile(file) ?: return true
-        val locks = synced.session.locks
-        return when (locks.access(synced.path)) {
+        val session = synced.session
+        return when (session.writeAccess(synced.path)) {
             is WriteAccess.LockedBy -> false
             WriteAccess.Acquiring -> {
-                locks.requestLease(synced.path)
+                session.requestLease(synced.path)
                 true
             }
             WriteAccess.Allowed, WriteAccess.WaitingForLiveUpdates -> true
@@ -215,7 +216,7 @@ class PlatformFileBanner : EditorNotificationProvider, DumbAware {
             }
             is FileNotice.UploadFailed -> EditorNotificationPanel(editor, EditorNotificationPanel.Status.Error).apply {
                 text(uploadFailureText(notice))
-                createActionLabel("Retry") { synced.session.saver.retry(synced.path) }
+                createActionLabel("Retry") { synced.session.retryUpload(synced.path) }
                 createActionLabel("Use the platform version (discard my changes)") { editors.usePlatformVersion(file, synced) }
             }
             is FileNotice.LockedBy -> EditorNotificationPanel(editor, EditorNotificationPanel.Status.Warning).apply {
@@ -275,17 +276,16 @@ private const val UPLOAD_WAIT_MS = 15_000L
 internal fun flushPlatformEdits(project: Project, session: WorkspaceSession): Set<String> {
     FileDocumentManager.getInstance().saveAllDocuments()
     runWithModalProgressBlocking(project, "Saving DATAMIMIC files to the platform") {
-        withTimeoutOrNull(UPLOAD_WAIT_MS) {
-            // WHY: agents write files the IDE may not have noticed yet; a pass reads the disk itself.
-            try {
-                session.sync.syncNow()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // The unsaved paths below tell the caller this sync did not finish.
-            }
-            session.sync.awaitUploads()
+        // WHY: agents write files the IDE may not have noticed yet; a pass reads the disk itself.
+        try {
+            session.syncNow(UPLOAD_WAIT_MS.milliseconds)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // The unsaved paths below tell the caller this sync did not finish.
         }
     }
-    return session.saver.unconfirmedPaths() + session.sync.conflicts()
+    return session.unsyncedFiles()
+        .filter { it is SyncIssue.Conflict || it is SyncIssue.UnconfirmedUpload }
+        .mapTo(mutableSetOf()) { it.path }
 }

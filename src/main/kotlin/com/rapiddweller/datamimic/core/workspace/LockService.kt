@@ -38,7 +38,7 @@ internal fun PlatformException.isLockLoss() = code in LOCK_LOSS_CODES
  * Edit leases of one platform project: acquire before editing, renew while held, release when idle.
  * The live stream's projection decides foreign ownership; a lease is dropped only on positive evidence of loss.
  */
-class LockService(
+internal class LockService(
     private val projectId: String,
     private val api: LocksApi,
     private val scope: CoroutineScope,

@@ -36,6 +36,7 @@ import com.rapiddweller.datamimic.core.workspace.LocksApi
 import com.rapiddweller.datamimic.core.workspace.NoEditor
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.StreamState
+import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.core.workspace.UploadFileType
 import com.rapiddweller.datamimic.core.workspace.UploadTaskApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceApi
@@ -67,6 +68,7 @@ import org.junit.rules.TemporaryFolder
 import java.io.RandomAccessFile
 import java.net.http.HttpClient
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
 
 class CreationTest {
     @get:Rule
@@ -157,6 +159,50 @@ class CreationTest {
         val pulled = runBlocking { pullCreated(listOf(path), session) }
 
         assertEquals(listOf(CreatedFile(path, folder.root.resolve(path))), pulled)
+    }
+
+    @Test
+    fun `a pull returns the created file while the upload of another file still runs`() {
+        val other = "data/other.ent.csv"
+        platform.files[other] = "old" to "etag-1"
+        runBlocking { session.syncNow() }
+        Files.writeString(folder.root.resolve(other), "mine")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            session.localChanged(other)
+            awaitUntil { SyncIssue.UnconfirmedUpload(other) in session.unsyncedFiles() }
+
+            // WHY: the fake holds the upload for up to 5 s; a pull that waited for it would miss this limit.
+            val created = runBlocking { withTimeout(2_000) { create(customers) } }
+
+            assertEquals(listOf(CreatedFile(path, folder.root.resolve(path))), created)
+            assertTrue(SyncIssue.UnconfirmedUpload(other) in session.unsyncedFiles())
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a pull does not return a local copy whose upload is still pending`() {
+        platform.files[path] = "old" to "etag-1"
+        runBlocking { session.syncNow() }
+        Files.writeString(folder.root.resolve(path), "mine")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            session.localChanged(path)
+            awaitUntil { SyncIssue.UnconfirmedUpload(path) in session.unsyncedFiles() }
+            // The creation replaces the file on the platform while the local edit waits for its upload.
+            platform.files[path] = "new" to "etag-2"
+
+            val pulled = runBlocking { pullCreated(listOf(path), session) }
+
+            assertEquals(listOf(CreatedFile(path, null)), pulled)
+            assertEquals("mine", Files.readString(folder.root.resolve(path)))
+        } finally {
+            gate.countDown()
+        }
     }
 
     @Test
@@ -574,4 +620,11 @@ class CreationTest {
         assertEquals(listOf("cases.opctl.csv"), created.map { it.path })
         assertNotNull(created.single().local)
     }
+
+    private fun awaitUntil(condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (!condition() && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertTrue("the condition did not become true in time", condition())
+    }
+
 }

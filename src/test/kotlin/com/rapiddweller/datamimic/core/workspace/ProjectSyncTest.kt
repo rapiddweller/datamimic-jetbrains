@@ -12,6 +12,7 @@ import com.rapiddweller.datamimic.core.SessionService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -31,6 +32,9 @@ import java.net.http.HttpClient
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 
 /** Never has unsaved edits and ignores refreshes: the editor of a sync that runs without an IDE. */
 internal object NoEditor : LocalEditor {
@@ -122,6 +126,180 @@ class ProjectSyncTest {
     }
 
     @Test
+    fun `a sync that brings every file in step completes`() {
+        val result = runBlocking { session.syncNow() }
+
+        assertEquals(SyncResult.Completed, result)
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+        assertTrue(session.isDownloaded(PATH))
+    }
+
+    @Test
+    fun `a sync names each file that is not on the platform, with its kind`() {
+        platform.files["model/other.xml"] = "<setup other='1'/>" to "etag-1"
+        platform.files["model/gone.xml"] = "<setup gone='1'/>" to "etag-1"
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        platform.files[PATH] = "<setup theirs='1'/>" to "etag-2"
+        write("model/other.xml", "<setup other='2'/>")
+        platform.failingUploads = 1
+        Files.delete(file("model/gone.xml"))
+        platform.files["data/broken.csv"] = "a" to "etag-1"
+        platform.failingReads += "data/broken.csv"
+        platform.files["Case.xml"] = "<a/>" to "etag-1"
+        platform.files["case.xml"] = "<b/>" to "etag-1"
+        updates.clear()
+        session.refreshTree()
+
+        val result = runBlocking { session.syncNow() }
+
+        val failed = SyncIssue.Failed("data/broken.csv", (result as SyncResult.CompletedWithIssues).issues.filterIsInstance<SyncIssue.Failed>().single().message)
+        assertTrue(failed.message, failed.message.isNotBlank())
+        val expected = listOf(
+            SyncIssue.Conflict(PATH),
+            SyncIssue.UnconfirmedUpload("model/other.xml"),
+            SyncIssue.MissingLocally("model/gone.xml"),
+            failed,
+            SyncIssue.NotSyncable("Case.xml"),
+            SyncIssue.NotSyncable("case.xml"),
+        )
+        assertEquals(expected, result.issues)
+        assertEquals(expected, session.unsyncedFiles())
+        assertFalse(session.isDownloaded(PATH))
+        // WHY: the notifications get their text from the same issues as the result. The pass that refreshTree started can also send them.
+        val problems = updates.filterIsInstance<WorkspaceUpdate.SyncProblem>()
+        assertEquals(listOf(failed), problems.last { it.summary == "Could not sync" }.issues)
+        assertEquals(expected.filterIsInstance<SyncIssue.NotSyncable>(), problems.last { it.summary != "Could not sync" }.issues)
+        assertEquals("Could not sync:\ndata/broken.csv: ${failed.message}", problems.last { it.summary == "Could not sync" }.message)
+    }
+
+    @Test
+    fun `a local file that cannot be read is not downloaded, and the check does not throw`() {
+        syncNow()
+        assertTrue(session.isDownloaded(PATH))
+        val file = file(PATH).toFile()
+        assumeTrue("the file system can deny reading", file.setReadable(false) && !file.canRead())
+        try {
+            assertFalse(session.isDownloaded(PATH))
+        } finally {
+            file.setReadable(true)
+        }
+        assertFalse("a folder is not a downloaded file", session.isDownloaded("model"))
+    }
+
+    @Test
+    fun `a sync without waiting for uploads returns while an upload runs`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking { session.syncNow(uploadWait = Duration.ZERO) }
+
+            assertEquals(SyncResult.CompletedWithIssues(listOf(SyncIssue.UnconfirmedUpload(PATH))), result)
+        } finally {
+            gate.countDown()
+        }
+        awaitUploads()
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+    }
+
+    @Test
+    fun `a sync stops waiting for a stuck upload and reports its file`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking { session.syncNow(uploadWait = 50.milliseconds) }
+
+            assertEquals(SyncResult.CompletedWithIssues(listOf(SyncIssue.UnconfirmedUpload(PATH))), result)
+        } finally {
+            gate.countDown()
+        }
+        awaitUploads()
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+    }
+
+    @Test
+    fun `a local change that waits for a running pass is an unconfirmed upload`() {
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        runBlocking {
+            val sync = async(kotlinx.coroutines.Dispatchers.Default) { session.syncNow() }
+            try {
+                awaitUntil { platform.treeReads > 0 }
+                session.sync.localChanged(PATH)
+
+                assertEquals(listOf(SyncIssue.UnconfirmedUpload(PATH)), session.unsyncedFiles())
+            } finally {
+                gate.countDown()
+            }
+            sync.await()
+        }
+    }
+
+    @Test
+    fun `closing the session while a sync waits for an upload gives a sync that is not finished`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking {
+                val sync = async(kotlinx.coroutines.Dispatchers.Default) { session.syncNow() }
+                awaitUntil { session.saver.isUploading(PATH) }
+                session.beginShutdown(release = false)
+                sync.await()
+            }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), result)
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a sync that runs longer than the time limit is not finished`() {
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        try {
+            val result = runBlocking { session.syncNow(50.milliseconds) }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT), result)
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a sync stopped by the end of the session is not finished`() {
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        try {
+            val result = runBlocking {
+                val sync = async { session.syncNow() }
+                awaitUntil { platform.treeReads > 0 }
+                session.beginShutdown(release = false)
+                sync.await()
+            }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), result)
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), runBlocking { session.syncNow() })
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a sync fails when the platform cannot be reached`() {
+        platform.failingTreeReads = 1
+
+        assertThrows(Exception::class.java) { runBlocking { session.syncNow() } }
+    }
+
+    @Test
     fun `a platform path through a link inside the folder is not written`() {
         val outside = temp.newFolder("outside").toPath()
         Files.createSymbolicLink(folder.root.resolve("linked"), outside)
@@ -202,7 +380,9 @@ class ProjectSyncTest {
 
         assertEquals("<setup theirs='1'/>", read(PATH))
         assertTrue(PATH in platform.files)
-        assertTrue(awaitUpdate<WorkspaceUpdate.SyncProblem>().message.startsWith("Could not delete $PATH"))
+        val problem = awaitUpdate<WorkspaceUpdate.SyncProblem>()
+        // WHY: the summary names the path, so the error follows on the same line.
+        assertEquals("Could not delete $PATH on the platform: ${(problem.issues.single() as SyncIssue.Failed).message}", problem.message)
     }
 
     @Test
@@ -400,7 +580,11 @@ class ProjectSyncTest {
 
         assertFalse(Files.exists(file("model/again.xml")))
         assertTrue("model/renamed.xml" in platform.files)
-        assertTrue(awaitUpdate<WorkspaceUpdate.SyncProblem>().message.startsWith("Could not move"))
+        val problem = awaitUpdate<WorkspaceUpdate.SyncProblem>()
+        assertEquals(
+            "Could not move model/renamed.xml on the platform, so it keeps its old name: ${(problem.issues.single() as SyncIssue.Failed).message}",
+            problem.message,
+        )
     }
 
     @Test
