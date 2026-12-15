@@ -11,7 +11,7 @@ sealed interface SyncIssue {
     /** The file changed here and on the platform. The user must select the version to keep. */
     data class Conflict(override val path: String) : SyncIssue
 
-    /** The platform did not confirm the last saved content yet: the upload runs or failed. */
+    /** The platform did not confirm the last saved content yet: the upload waits to start, runs or failed. */
     data class UnconfirmedUpload(override val path: String) : SyncIssue
 
     /** The file is not in the folder, but it is on the platform. The user decides to restore it or to delete it there. */
@@ -32,7 +32,12 @@ internal fun SyncIssue.text(): String = if (this is SyncIssue.Failed) "$path: $m
 
 /** The result of one full sync pass. */
 sealed interface SyncResult {
-    /** The pass ran to the end, and the platform has the local state of every file. */
+    /**
+     * The pass ran to the end, and the platform has the local state of every file.
+     *
+     * It does not mean that every platform change is in the local folder. A file with unsaved edits in an editor keeps
+     * its local version until a later pass.
+     */
     data object Completed : SyncResult
 
     /** The pass ran to the end, but [issues] are not the same here and on the platform. */

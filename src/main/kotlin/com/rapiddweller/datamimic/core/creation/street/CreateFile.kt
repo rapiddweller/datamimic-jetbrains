@@ -20,6 +20,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
+import kotlin.time.Duration
 
 /** One file that the platform created. [local] is null when the file is not in the local folder (yet). */
 data class CreatedFile(val path: String, val local: Path?)
@@ -156,7 +157,7 @@ fun withEmbeddedFiles(fields: List<Field>, values: Map<String, String>): Map<Str
 suspend fun pullCreated(paths: List<String>, session: WorkspaceSession): CreatedFiles {
     try {
         withContext(Dispatchers.IO) { session.refreshTree() }
-        session.syncNow(awaitUploads = false)
+        session.syncNow(uploadWait = Duration.ZERO)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {

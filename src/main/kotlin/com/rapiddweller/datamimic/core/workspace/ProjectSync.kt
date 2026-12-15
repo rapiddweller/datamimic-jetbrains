@@ -21,7 +21,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 /** What one sync pass does with a path whose local file, platform file and base disagree. */
 enum class SyncStep {
@@ -100,7 +99,8 @@ internal class ProjectSync(
     // WHY: one change at a time, so a download and an upload of the same file can never interleave.
     private val mutex = Mutex()
     private val passRequested = AtomicBoolean(false)
-    private val pendingLocalChanges = AtomicInteger()
+    /** Local changes that wait for their upload to start: path → number of waiting changes. */
+    private val pendingLocalChanges = ConcurrentHashMap<String, Int>()
 
     /** Paths the user is deleting or moving in the IDE; a pass must not mistake them for changes made elsewhere. */
     private val intents = ConcurrentHashMap.newKeySet<String>()
@@ -126,7 +126,8 @@ internal class ProjectSync(
         val issues = linkedMapOf<String, SyncIssue>()
         fun add(issue: SyncIssue) = issues.putIfAbsent(issue.path, issue)
         conflicts.sorted().forEach { add(SyncIssue.Conflict(it)) }
-        saver.unconfirmedPaths().sorted().forEach { add(SyncIssue.UnconfirmedUpload(it)) }
+        // WHY: a change that waits for the mutex is not in the saver yet, but its file is not on the platform either.
+        (saver.unconfirmedPaths() + pendingLocalChanges.keys).sorted().forEach { add(SyncIssue.UnconfirmedUpload(it)) }
         missing.sorted().forEach { add(SyncIssue.MissingLocally(it)) }
         failed.toSortedMap().forEach { (path, message) -> add(SyncIssue.Failed(path, message)) }
         unsyncable.sorted().forEach { add(SyncIssue.NotSyncable(it)) }
@@ -157,25 +158,25 @@ internal class ProjectSync(
     /** The IDE saved [path], or something else wrote it: uploads it unless it is what the platform already has. */
     fun localChanged(path: String) {
         if (!accepting()) return
-        pendingLocalChanges.incrementAndGet()
+        pendingLocalChanges.merge(path, 1, Int::plus)
         scope.launch(Dispatchers.IO) {
-            try {
-                mutex.withLock {
-                    if (path in conflicts || isIntended(path) || isReadOnly(path)) return@withLock
-                    val file = folder.resolve(path) ?: return@withLock
-                    val bytes = runCatching { Files.readAllBytes(file) }.getOrNull() ?: return@withLock
-                    if (bases.get(path)?.sha256 == sha256(bytes)) return@withLock
-                    saver.save(path, bytes)
-                }
-            } finally {
-                pendingLocalChanges.decrementAndGet()
+            mutex.withLock {
+                if (path in conflicts || isIntended(path) || isReadOnly(path)) return@withLock
+                val file = folder.resolve(path) ?: return@withLock
+                val bytes = runCatching { Files.readAllBytes(file) }.getOrNull() ?: return@withLock
+                if (bases.get(path)?.sha256 == sha256(bytes)) return@withLock
+                saver.save(path, bytes)
             }
+        }.invokeOnCompletion {
+            // WHY: this also runs when the session closed before the job started, so no path stays pending.
+            pendingLocalChanges.computeIfPresent(path) { _, count -> if (count == 1) null else count - 1 }
         }
     }
 
-    /** Returns once every local change reported so far is uploaded or has failed. */
+    /** Returns once every local change reported so far is uploaded or has failed, or when the session closes. */
     suspend fun awaitUploads() {
-        while (pendingLocalChanges.get() > 0 || saver.isUploading()) delay(100)
+        // WHY: the caller waits in its own coroutine, so the end of the session does not cancel this loop.
+        while (accepting() && (pendingLocalChanges.isNotEmpty() || saver.isUploading())) delay(100)
     }
 
     /** The user created a folder in the IDE. */

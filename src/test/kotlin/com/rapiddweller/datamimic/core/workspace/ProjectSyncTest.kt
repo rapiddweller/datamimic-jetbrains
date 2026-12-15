@@ -33,6 +33,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 /** Never has unsaved edits and ignores refreshes: the editor of a sync that runs without an IDE. */
@@ -193,7 +194,7 @@ class ProjectSyncTest {
         val gate = CountDownLatch(1)
         platform.uploadGate = gate
         try {
-            val result = runBlocking { session.syncNow(awaitUploads = false) }
+            val result = runBlocking { session.syncNow(uploadWait = Duration.ZERO) }
 
             assertEquals(SyncResult.CompletedWithIssues(listOf(SyncIssue.UnconfirmedUpload(PATH))), result)
         } finally {
@@ -201,6 +202,62 @@ class ProjectSyncTest {
         }
         awaitUploads()
         assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+    }
+
+    @Test
+    fun `a sync stops waiting for a stuck upload and reports its file`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking { session.syncNow(uploadWait = 50.milliseconds) }
+
+            assertEquals(SyncResult.CompletedWithIssues(listOf(SyncIssue.UnconfirmedUpload(PATH))), result)
+        } finally {
+            gate.countDown()
+        }
+        awaitUploads()
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+    }
+
+    @Test
+    fun `a local change that waits for a running pass is an unconfirmed upload`() {
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        runBlocking {
+            val sync = async(kotlinx.coroutines.Dispatchers.Default) { session.syncNow() }
+            try {
+                awaitUntil { platform.treeReads > 0 }
+                session.sync.localChanged(PATH)
+
+                assertEquals(listOf(SyncIssue.UnconfirmedUpload(PATH)), session.unsyncedFiles())
+            } finally {
+                gate.countDown()
+            }
+            sync.await()
+        }
+    }
+
+    @Test
+    fun `closing the session while a sync waits for an upload gives a sync that is not finished`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking {
+                val sync = async(kotlinx.coroutines.Dispatchers.Default) { session.syncNow() }
+                awaitUntil { session.saver.isUploading(PATH) }
+                session.beginShutdown(release = false)
+                sync.await()
+            }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), result)
+        } finally {
+            gate.countDown()
+        }
     }
 
     @Test

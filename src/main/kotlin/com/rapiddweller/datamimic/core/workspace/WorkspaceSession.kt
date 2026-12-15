@@ -24,6 +24,7 @@ import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private class WorkspaceWork(parent: CoroutineScope) {
     private val job = SupervisorJob(parent.coroutineContext[Job])
@@ -202,14 +203,15 @@ class WorkspaceSession(
     fun retryUpload(path: String) = saver.retry(path)
 
     /**
-     * Runs one full sync pass. With [awaitUploads], it then waits until no upload runs.
+     * Runs one full sync pass. Then it waits until no upload runs, for [uploadWait] at most.
      *
-     * @param awaitUploads false when the caller needs only files from the platform: uploads continue in the background
-     *   and show as [SyncIssue.UnconfirmedUpload].
+     * @param uploadWait the longest wait for uploads after the pass. When it ends, the uploads continue in the
+     *   background, and their files show as [SyncIssue.UnconfirmedUpload]. Use [Duration.ZERO] when the caller needs
+     *   only files from the platform.
      * @return [SyncResult.NotFinished] when [timeout] ends first or this session closes.
      * @throws Exception when the platform cannot be reached.
      */
-    suspend fun syncNow(timeout: Duration = Duration.INFINITE, awaitUploads: Boolean = true): SyncResult {
+    suspend fun syncNow(timeout: Duration = Duration.INFINITE, uploadWait: Duration = DEFAULT_UPLOAD_WAIT): SyncResult {
         if (!work.accept()) return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
         try {
             withTimeoutOrNull(timeout) {
@@ -222,7 +224,8 @@ class WorkspaceSession(
                     e
                 }
                 // WHY: uploads that a save started before this pass still go on when the pass fails.
-                if (awaitUploads) sync.awaitUploads()
+                // A stuck upload must not block the caller: its file stays unconfirmed and shows in the result.
+                withTimeoutOrNull(uploadWait) { sync.awaitUploads() }
                 if (failure != null) throw failure
             } ?: return SyncResult.NotFinished(SyncResult.Reason.TIMEOUT)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -230,6 +233,8 @@ class WorkspaceSession(
             currentCoroutineContext().ensureActive()
             return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
         }
+        // WHY: the end of the session stops the uploads; their files must not look like a completed pass with issues.
+        if (!work.accept()) return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
         val issues = unsyncedFiles()
         return if (issues.isEmpty()) SyncResult.Completed else SyncResult.CompletedWithIssues(issues)
     }
@@ -363,5 +368,10 @@ class WorkspaceSession(
                 // The next workspace event retries the refresh.
             }
         }
+    }
+
+    companion object {
+        /** The default longest wait of [syncNow] for uploads after the pass. */
+        val DEFAULT_UPLOAD_WAIT: Duration = 15.seconds
     }
 }

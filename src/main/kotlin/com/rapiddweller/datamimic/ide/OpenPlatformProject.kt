@@ -24,6 +24,8 @@ import com.rapiddweller.datamimic.core.PlatformProject
 import com.rapiddweller.datamimic.core.mcp.McpServer
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
+import com.rapiddweller.datamimic.core.workspace.SyncIssue
+import com.rapiddweller.datamimic.core.workspace.SyncResult
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +118,7 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
     var root: Path? = null
     var workspacePrepared = false
     var projectOpened = false
+    var unconfirmed = emptyList<String>()
     try {
         val projectRoot = ProjectFolder.locationFor(PROJECTS_HOME, origin, target)
         root = projectRoot
@@ -126,7 +129,16 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
                 val identity = FolderIdentity(origin, target.id, target.name)
                 val workspace = platform.workspace(target.id, folder, identity)
                 workspacePrepared = true
-                workspace.syncNow()
+                when (val sync = workspace.syncNow()) {
+                    SyncResult.Completed -> Unit
+                    is SyncResult.CompletedWithIssues ->
+                        unconfirmed = sync.issues.filterIsInstance<SyncIssue.UnconfirmedUpload>().map { it.path }
+                    // WHY: the session closed, for example after a sign-out. The finally block below removes the workspace.
+                    is SyncResult.NotFinished -> {
+                        LOG.info("Opening ${target.id} stopped: the sync did not finish (${sync.reason})")
+                        return@withContext null
+                    }
+                }
                 try {
                     var warnings = emptyList<String>()
                     junieServer = platform.publishMcp(origin, target.id, projectRoot, completeSetup = false) { server ->
@@ -140,10 +152,18 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
                     listOf("Junie MCP: ${e.message ?: e.javaClass.simpleName}")
                 }
             }
-        }
+        } ?: return
         val openedProject = openDownloadedProject(projectRoot)
             ?: throw IllegalStateException("The IDE did not open the downloaded DATAMIMIC project.")
         projectOpened = true
+        if (unconfirmed.isNotEmpty()) {
+            Messages.showWarningDialog(
+                openedProject,
+                "The platform did not confirm the upload of these files yet. The upload continues in the background. " +
+                    "A failed upload shows in the editor of the file.\n\n" + unconfirmed.joinToString("\n"),
+                "Upload Not Confirmed",
+            )
+        }
         if (junieWarnings.isNotEmpty()) {
             Messages.showWarningDialog(openedProject, junieWarnings.joinToString("\n"), "Junie Setup Incomplete")
         }
