@@ -148,11 +148,15 @@ fun withEmbeddedFiles(fields: List<Field>, values: Map<String, String>): Map<Str
         values[field.id]?.trim()?.takeIf { it.isNotEmpty() }?.let { field.id to embeddedContent(it) }
     }
 
-/** Pulls files that the platform created into the local folder. It never throws, except for a cancellation. */
+/**
+ * Pulls files that the platform created into the local folder. It returns when one pass ends, and gives a local file
+ * only for a path whose local copy is the new platform version. Uploads of other files continue in the background.
+ * It never throws, except for a cancellation.
+ */
 suspend fun pullCreated(paths: List<String>, session: WorkspaceSession): CreatedFiles {
     try {
         withContext(Dispatchers.IO) { session.refreshTree() }
-        session.syncNow()
+        session.syncNow(awaitUploads = false)
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
@@ -161,6 +165,6 @@ suspend fun pullCreated(paths: List<String>, session: WorkspaceSession): Created
     return paths.map { CreatedFile(it, localFile(session, it)) }
 }
 
-// WHY: the sync result lists problems of all files; only the file and its platform version prove the pull of this one.
+// WHY: the sync result lists problems of all files; only a local copy of the refreshed platform version proves the pull.
 private fun localFile(session: WorkspaceSession, path: String): Path? =
     session.folder.resolve(path)?.takeIf { session.isDownloaded(path) }

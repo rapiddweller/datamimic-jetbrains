@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
 import java.net.http.HttpClient
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
@@ -58,9 +59,17 @@ sealed interface WorkspaceUpdate {
     /** Files deleted locally, but not in the IDE; they stay on the platform until the user decides. Empty when none are left. */
     data class MissingLocally(val paths: Set<String>) : WorkspaceUpdate
 
-    /** A sync step failed, or the platform has files that this computer cannot store. [message] is the text for the user. */
-    data class SyncProblem(val summary: String, val issues: List<SyncIssue>) : WorkspaceUpdate {
-        val message: String get() = "$summary:\n" + issues.joinToString("\n") { it.text() }
+    /**
+     * A sync step failed, or the platform has files that this computer cannot store. [message] is the text for the user.
+     * When [summary] already names the path of each issue, the message shows only the errors after it.
+     */
+    data class SyncProblem(val summary: String, val issues: List<SyncIssue>, val pathInSummary: Boolean = false) : WorkspaceUpdate {
+        val message: String
+            get() = if (pathInSummary) {
+                "$summary: " + issues.joinToString("\n") { (it as? SyncIssue.Failed)?.message ?: it.path }
+            } else {
+                "$summary:\n" + issues.joinToString("\n") { it.text() }
+            }
     }
 }
 
@@ -193,12 +202,14 @@ class WorkspaceSession(
     fun retryUpload(path: String) = saver.retry(path)
 
     /**
-     * Runs one full sync pass, then waits until the platform confirmed the uploads it started.
+     * Runs one full sync pass. With [awaitUploads], it then waits until no upload runs.
      *
+     * @param awaitUploads false when the caller needs only files from the platform: uploads continue in the background
+     *   and show as [SyncIssue.UnconfirmedUpload].
      * @return [SyncResult.NotFinished] when [timeout] ends first or this session closes.
      * @throws Exception when the platform cannot be reached.
      */
-    suspend fun syncNow(timeout: Duration = Duration.INFINITE): SyncResult {
+    suspend fun syncNow(timeout: Duration = Duration.INFINITE, awaitUploads: Boolean = true): SyncResult {
         if (!work.accept()) return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
         try {
             withTimeoutOrNull(timeout) {
@@ -211,7 +222,7 @@ class WorkspaceSession(
                     e
                 }
                 // WHY: uploads that a save started before this pass still go on when the pass fails.
-                sync.awaitUploads()
+                if (awaitUploads) sync.awaitUploads()
                 if (failure != null) throw failure
             } ?: return SyncResult.NotFinished(SyncResult.Reason.TIMEOUT)
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -229,10 +240,23 @@ class WorkspaceSession(
     /** All files whose local state is not on the platform, one issue for each path. */
     fun unsyncedFiles(): List<SyncIssue> = sync.issues()
 
-    /** The local file of [path] exists, has a known platform version and is not in conflict. */
+    /**
+     * The local file of [path] holds the platform version that the last tree read shows: its base has that version, its
+     * content matches the base, and it has no pending upload and no conflict. Read the tree first, for example with
+     * [refreshTree]. A file that cannot be read is not downloaded; this function does not throw for it.
+     */
     fun isDownloaded(path: String): Boolean {
         val file = folder.resolve(path) ?: return false
-        return Files.isRegularFile(file) && bases.get(path) != null && !sync.isConflict(path)
+        val latest = cachedTree?.entry(path)?.etag ?: return false
+        val base = bases.get(path) ?: return false
+        // WHY: an earlier base and the old file stay while the upload of a local edit runs; that file is not the platform version.
+        if (base.etag != latest || sync.isConflict(path) || saver.needsLease(path) || saver.state(path) != UploadState.Synced) return false
+        val bytes = try {
+            Files.readAllBytes(file)
+        } catch (_: IOException) {
+            return false
+        }
+        return sha256(bytes) == base.sha256
     }
 
     /** The IDE saved [path], or something else wrote it. */

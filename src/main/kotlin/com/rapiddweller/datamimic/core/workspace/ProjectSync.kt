@@ -492,7 +492,8 @@ internal class ProjectSync(
                     } catch (_: Exception) {
                         // Report the platform failure even when restoring the local file also fails.
                     }
-                    onUpdate(WorkspaceUpdate.SyncProblem(failure, listOf(SyncIssue.Failed(path, error.message ?: error.javaClass.simpleName))))
+                    val issue = SyncIssue.Failed(path, error.message ?: error.javaClass.simpleName)
+                    onUpdate(WorkspaceUpdate.SyncProblem(failure, listOf(issue), pathInSummary = true))
                 }
             }
             requestSync()

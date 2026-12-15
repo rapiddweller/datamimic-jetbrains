@@ -173,6 +173,37 @@ class ProjectSyncTest {
     }
 
     @Test
+    fun `a local file that cannot be read is not downloaded, and the check does not throw`() {
+        syncNow()
+        assertTrue(session.isDownloaded(PATH))
+        val file = file(PATH).toFile()
+        assumeTrue("the file system can deny reading", file.setReadable(false) && !file.canRead())
+        try {
+            assertFalse(session.isDownloaded(PATH))
+        } finally {
+            file.setReadable(true)
+        }
+        assertFalse("a folder is not a downloaded file", session.isDownloaded("model"))
+    }
+
+    @Test
+    fun `a sync without waiting for uploads returns while an upload runs`() {
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+        try {
+            val result = runBlocking { session.syncNow(awaitUploads = false) }
+
+            assertEquals(SyncResult.CompletedWithIssues(listOf(SyncIssue.UnconfirmedUpload(PATH))), result)
+        } finally {
+            gate.countDown()
+        }
+        awaitUploads()
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+    }
+
+    @Test
     fun `a sync that runs longer than the time limit is not finished`() {
         val gate = CountDownLatch(1)
         platform.treeGate = gate
@@ -292,7 +323,9 @@ class ProjectSyncTest {
 
         assertEquals("<setup theirs='1'/>", read(PATH))
         assertTrue(PATH in platform.files)
-        assertTrue(awaitUpdate<WorkspaceUpdate.SyncProblem>().message.startsWith("Could not delete $PATH"))
+        val problem = awaitUpdate<WorkspaceUpdate.SyncProblem>()
+        // WHY: the summary names the path, so the error follows on the same line.
+        assertEquals("Could not delete $PATH on the platform: ${(problem.issues.single() as SyncIssue.Failed).message}", problem.message)
     }
 
     @Test
@@ -490,7 +523,11 @@ class ProjectSyncTest {
 
         assertFalse(Files.exists(file("model/again.xml")))
         assertTrue("model/renamed.xml" in platform.files)
-        assertTrue(awaitUpdate<WorkspaceUpdate.SyncProblem>().message.startsWith("Could not move"))
+        val problem = awaitUpdate<WorkspaceUpdate.SyncProblem>()
+        assertEquals(
+            "Could not move model/renamed.xml on the platform, so it keeps its old name: ${(problem.issues.single() as SyncIssue.Failed).message}",
+            problem.message,
+        )
     }
 
     @Test
