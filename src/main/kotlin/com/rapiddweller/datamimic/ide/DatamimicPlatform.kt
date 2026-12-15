@@ -32,6 +32,7 @@ import com.rapiddweller.datamimic.core.ProjectsApi
 import com.rapiddweller.datamimic.core.SessionExpiredException
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.generation.GenerationApi
+import com.rapiddweller.datamimic.core.generation.GenerationService
 import com.rapiddweller.datamimic.core.lsp.LspApi
 import com.rapiddweller.datamimic.core.lsp.LspBridge
 import com.rapiddweller.datamimic.core.lsp.LspLink
@@ -204,6 +205,9 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     private val stateFlow = MutableStateFlow<AuthState>(AuthState.Unknown)
     val state: StateFlow<AuthState> = stateFlow
     private val authVersion = AtomicLong()
+
+    /** Starts generations. A sign-in or sign-out makes its preparations stale. */
+    val generationService = GenerationService(generation) { state.value as? AuthState.SignedIn }
 
     var lastPlatformUrl: String?
         get() = PropertiesComponent.getInstance().getValue(PLATFORM_URL_KEY)
