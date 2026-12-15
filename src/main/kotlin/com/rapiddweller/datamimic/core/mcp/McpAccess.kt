@@ -151,7 +151,10 @@ class McpAccess(
                 // WHY: a replaced pending token can be live in an agent; keep it until the revocation below.
                 val retired = (stored.retired + listOfNotNull(stored.pending)).filter { old -> old.expiresAt.isAfter(now) }
                 try { store.save(key, json.encodeToString(Credentials.serializer(), stored.copy(pending = it, retired = retired))) }
-                catch (e: Exception) { revoke(api, projectId, it); throw e }
+                catch (e: Exception) {
+                    if (!revoke(api, projectId, it)) warning("An unused MCP token could not be revoked. It will expire automatically.")
+                    throw e
+                }
             }
             val server = McpServer("${origin.value}/api/v2/mcp/projects/${encode(projectId)}", mapOf(
                 PlatformHeader.AUTHORIZATION.wireName to "Bearer ${credential.secret}",
@@ -161,13 +164,20 @@ class McpAccess(
             publish(server)
             // Startup publishes Junie first; keep both secrets until all setup agents receive the replacement.
             if (!completeSetup) return@withLock server
-            try { store.save(key, json.encodeToString(Credentials.serializer(), Credentials(active = credential))) }
+            // WHY: save the tokens to revoke first, so a failed revocation or a stopped IDE does not lose their names.
+            val toRevoke = (listOfNotNull(stored.active, stored.pending) + stored.retired)
+                .filter { it.name != credential.name && it.expiresAt.isAfter(now) }.distinctBy { it.name }
+            try { store.save(key, json.encodeToString(Credentials.serializer(), Credentials(active = credential, retired = toRevoke))) }
             catch (_: Exception) {
                 warning("MCP is configured, but saving its credential state failed. The saved secret is retained.")
                 return@withLock server
             }
-            (listOfNotNull(stored.active, stored.pending) + stored.retired).filter { it.name != credential.name }
-                .distinctBy { it.name }.forEach { revoke(api, projectId, it) }
+            val failed = toRevoke.filterNot { revoke(api, projectId, it) }
+            if (failed.size != toRevoke.size) {
+                try { store.save(key, json.encodeToString(Credentials.serializer(), Credentials(active = credential, retired = failed))) }
+                catch (_: Exception) { /* The revoked names stay; a later revocation of them gets 404, which counts as done. */ }
+            }
+            if (failed.isNotEmpty()) warning("An unused MCP token could not be revoked. The plugin tries again at the next connection or renewal.")
             server
         }
     }
@@ -181,10 +191,9 @@ class McpAccess(
         }
         error("Token creation attempts exhausted.")
     }
-    private fun revoke(api: ProjectTokensApi, projectId: String, token: ProjectToken) {
-        try { api.delete(projectId, token.name) }
-        catch (_: Exception) { warning("An unused MCP token could not be revoked. It will expire automatically.") }
-    }
+    /** True when the token is revoked or the platform no longer has it. */
+    private fun revoke(api: ProjectTokensApi, projectId: String, token: ProjectToken): Boolean =
+        try { api.delete(projectId, token.name); true } catch (_: Exception) { false }
     private fun digest(value: String): String = Base64.getUrlEncoder().withoutPadding()
         .encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
     private companion object {

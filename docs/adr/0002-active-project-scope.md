@@ -43,7 +43,7 @@ flowchart LR
   Transient failures retry at most 17 times: 5 minutes, 10 minutes, then 15 minutes per retry.
   The first setup also retries. A success starts a new series of retries.
   An agent registration failure counts as transient. The other agents stay connected.
-  Permission failures stop automatic retries. Token cleanup failures leave the unused token to expire.
+  Permission failures stop automatic retries. A token that the plugin cannot revoke stays in the storage as retired. The plugin tries again at each complete setup until the token expires.
 - Agents get their own client binding, never the IDE's, so their file locks are separate from the editor's.
 - Registration, per agent:
   - **Claude Code:** `claude mcp add --scope local` in the project directory. The token stays in the user's Claude

@@ -269,6 +269,28 @@ class McpTest {
     }
 
     @Test
+    fun `a failed revocation is tried again at the next publication`() {
+        val warnings = mutableListOf<String>()
+        val access = McpAccess(tokens, "IU", store, lock, { warnings += it }, clock)
+        val editor = access.server(platform.origin, "p1")
+        platform.tokenRoles = listOf("viewer")
+        platform.tokenDeleteFailures = 1
+
+        val viewer = access.server(platform.origin, "p1")
+
+        assertTrue(warnings.single().contains("tries again"))
+        assertTrue("the editor token stays live after the failed revocation",
+            platform.projectTokens.values.any { "Bearer ${it.first}" == editor.headers["Authorization"] })
+
+        assertEquals(viewer.headers, access.server(platform.origin, "p1").headers)
+
+        assertEquals(1, platform.projectTokens.size)
+        assertEquals(viewer.headers["Authorization"], "Bearer ${platform.projectTokens.values.single().first}")
+        assertFalse(secrets.values.any { it.contains("\"retired\":[{") })
+        assertEquals(1, warnings.size)
+    }
+
+    @Test
     fun `a stored secret without a role is not reused`() {
         val first = access.server(platform.origin, "p1")
         secrets.replaceAll { _, value -> value.replace(",\"role\":\"editor\"", "") }
