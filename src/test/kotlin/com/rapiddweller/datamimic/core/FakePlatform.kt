@@ -163,6 +163,10 @@ class FakePlatform : AutoCloseable {
     var tokenRoles = listOf("viewer", "runner", "editor")
     var tokenConflicts = 0
     var tokenCreateCalls = 0
+    /** The role of each create request, in order. */
+    val tokenCreateRoles = mutableListOf<String?>()
+    /** The next DELETE requests of a project token that fail with 503. */
+    var tokenDeleteFailures = 0
     var accountId = 7
 
     /** Whether the project has its hosted language server turned on. */
@@ -486,12 +490,13 @@ class FakePlatform : AutoCloseable {
             val name = exchange.projectPath("/api/v2/projects/p1/project-access-tokens").removePrefix("/")
             when (exchange.requestMethod) {
                 "GET" -> exchange.respond(200, projectTokens.entries.joinToString(",", "[", "]") { (tokenName, value) -> tokenJson(tokenName, value, false) })
-                "DELETE" -> if (projectTokens.remove(name) == null) exchange.error(404, "NOT_FOUND", "missing") else exchange.respond(204, "")
+                "DELETE" -> if (tokenDeleteFailures-- > 0) exchange.error(503, "UNAVAILABLE", "try again") else if (projectTokens.remove(name) == null) exchange.error(404, "NOT_FOUND", "missing") else exchange.respond(204, "")
                 else -> {
                     val body = exchange.body()
                     val requested = Regex(""""name":"([^"]+)"""").find(body)!!.groupValues[1]
                     tokenCreateCalls++
                     val role = Regex("\"role\":\"([^\"]+)\"").find(body)?.groupValues?.get(1)
+                    tokenCreateRoles += role
                     if (role == null) return@authenticated exchange.error(422, "VALIDATION_ERROR", "role is required")
                     if (role !in tokenRoles) return@authenticated exchange.error(403, "TOKEN_ROLE_NOT_ALLOWED", "role is not allowed")
                     if (requested in projectTokens || tokenConflicts-- > 0) return@authenticated exchange.error(409, "TOKEN_NAME_CONFLICT", "Token name exists")
