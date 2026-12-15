@@ -12,6 +12,7 @@ import com.rapiddweller.datamimic.core.SessionService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -31,6 +32,8 @@ import java.net.http.HttpClient
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import kotlin.time.Duration.Companion.milliseconds
 
 /** Never has unsaved edits and ignores refreshes: the editor of a sync that runs without an IDE. */
 internal object NoEditor : LocalEditor {
@@ -119,6 +122,93 @@ class ProjectSyncTest {
         val problem = awaitUpdate<WorkspaceUpdate.SyncProblem>().message
         assertTrue(problem.contains("../escape.xml") && problem.contains("Case.xml") && problem.contains("case.xml"))
         assertEquals(0, platform.uploadsReceived)
+    }
+
+    @Test
+    fun `a sync that brings every file in step completes`() {
+        val result = runBlocking { session.syncNow() }
+
+        assertEquals(SyncResult.Completed, result)
+        assertEquals(emptyList<SyncIssue>(), session.unsyncedFiles())
+        assertTrue(session.isDownloaded(PATH))
+    }
+
+    @Test
+    fun `a sync names each file that is not on the platform, with its kind`() {
+        platform.files["model/other.xml"] = "<setup other='1'/>" to "etag-1"
+        platform.files["model/gone.xml"] = "<setup gone='1'/>" to "etag-1"
+        syncNow()
+        write(PATH, "<setup mine='1'/>")
+        platform.files[PATH] = "<setup theirs='1'/>" to "etag-2"
+        write("model/other.xml", "<setup other='2'/>")
+        platform.failingUploads = 1
+        Files.delete(file("model/gone.xml"))
+        platform.files["data/broken.csv"] = "a" to "etag-1"
+        platform.failingReads += "data/broken.csv"
+        platform.files["Case.xml"] = "<a/>" to "etag-1"
+        platform.files["case.xml"] = "<b/>" to "etag-1"
+        updates.clear()
+        session.refreshTree()
+
+        val result = runBlocking { session.syncNow() }
+
+        val failed = SyncIssue.Failed("data/broken.csv", (result as SyncResult.CompletedWithIssues).issues.filterIsInstance<SyncIssue.Failed>().single().message)
+        assertTrue(failed.message, failed.message.isNotBlank())
+        val expected = listOf(
+            SyncIssue.Conflict(PATH),
+            SyncIssue.UnconfirmedUpload("model/other.xml"),
+            SyncIssue.MissingLocally("model/gone.xml"),
+            failed,
+            SyncIssue.NotSyncable("Case.xml"),
+            SyncIssue.NotSyncable("case.xml"),
+        )
+        assertEquals(expected, result.issues)
+        assertEquals(expected, session.unsyncedFiles())
+        assertFalse(session.isDownloaded(PATH))
+        // WHY: the notifications get their text from the same issues as the result. The pass that refreshTree started can also send them.
+        val problems = updates.filterIsInstance<WorkspaceUpdate.SyncProblem>()
+        assertEquals(listOf(failed), problems.last { it.summary == "Could not sync" }.issues)
+        assertEquals(expected.filterIsInstance<SyncIssue.NotSyncable>(), problems.last { it.summary != "Could not sync" }.issues)
+        assertEquals("Could not sync:\ndata/broken.csv: ${failed.message}", problems.last { it.summary == "Could not sync" }.message)
+    }
+
+    @Test
+    fun `a sync that runs longer than the time limit is not finished`() {
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        try {
+            val result = runBlocking { session.syncNow(50.milliseconds) }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT), result)
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a sync stopped by the end of the session is not finished`() {
+        val gate = CountDownLatch(1)
+        platform.treeGate = gate
+        try {
+            val result = runBlocking {
+                val sync = async { session.syncNow() }
+                awaitUntil { platform.treeReads > 0 }
+                session.beginShutdown(release = false)
+                sync.await()
+            }
+
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), result)
+            assertEquals(SyncResult.NotFinished(SyncResult.Reason.CANCELLED), runBlocking { session.syncNow() })
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun `a sync fails when the platform cannot be reached`() {
+        platform.failingTreeReads = 1
+
+        assertThrows(Exception::class.java) { runBlocking { session.syncNow() } }
     }
 
     @Test

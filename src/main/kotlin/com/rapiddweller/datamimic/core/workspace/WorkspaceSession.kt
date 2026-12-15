@@ -12,12 +12,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.http.HttpClient
+import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration
 
 private class WorkspaceWork(parent: CoroutineScope) {
     private val job = SupervisorJob(parent.coroutineContext[Job])
@@ -53,7 +58,10 @@ sealed interface WorkspaceUpdate {
     /** Files deleted locally, but not in the IDE; they stay on the platform until the user decides. Empty when none are left. */
     data class MissingLocally(val paths: Set<String>) : WorkspaceUpdate
 
-    data class SyncProblem(val message: String) : WorkspaceUpdate
+    /** A sync step failed, or the platform has files that this computer cannot store. [message] is the text for the user. */
+    data class SyncProblem(val summary: String, val issues: List<SyncIssue>) : WorkspaceUpdate {
+        val message: String get() = "$summary:\n" + issues.joinToString("\n") { it.text() }
+    }
 }
 
 /** The one thing an editor of a platform file should tell the user, most urgent first. */
@@ -70,7 +78,10 @@ sealed interface FileNotice {
     data object PlatformUpdated : FileNotice
 }
 
-/** Everything this IDE does with one platform project and its local [folder]: tree, live locks, edit leases, uploads and sync. */
+/**
+ * Everything this IDE does with one platform project and its local [folder]: tree, live locks, edit leases, uploads and
+ * sync. Code outside this package uses only the public functions of this class; the parts behind them are internal.
+ */
 class WorkspaceSession(
     val projectId: String,
     val folder: ProjectFolder,
@@ -100,9 +111,9 @@ class WorkspaceSession(
 
     private val shown = ConcurrentHashMap.newKeySet<String>()
 
-    val bases = FileBases(folder)
+    internal val bases = FileBases(folder)
 
-    val locks: LockService = LockService(
+    internal val locks: LockService = LockService(
         projectId,
         locksApi,
         scope,
@@ -111,7 +122,7 @@ class WorkspaceSession(
         accepting = work::accept,
     )
 
-    val saver: FileSaver = FileSaver(
+    internal val saver: FileSaver = FileSaver(
         projectId,
         workspace,
         locks,
@@ -123,7 +134,7 @@ class WorkspaceSession(
         accepting = work::accept,
     )
 
-    val sync = ProjectSync(folder, projectId, workspace, bases, saver, locks, ::tree, ::loadTree, scope, work::accept, work::run, editor) { updatesFlow.tryEmit(it) }
+    internal val sync = ProjectSync(folder, projectId, workspace, bases, saver, locks, ::tree, ::loadTree, scope, work::accept, work::run, editor) { updatesFlow.tryEmit(it) }
 
     private val stream = WorkspaceEventStream(
         http,
@@ -168,6 +179,85 @@ class WorkspaceSession(
     suspend fun takeOver(path: String, generation: String): LockGrant = work.run {
         locks.takeover(path, generation)
     }
+
+    /** Whether this IDE can change [path] now. */
+    fun writeAccess(path: String): WriteAccess = locks.access(path)
+
+    /** Starts to take the edit lease of [path] in the background when the file is free. */
+    fun requestLease(path: String) = locks.requestLease(path)
+
+    /** The session ended on the platform: the leases cannot be renewed, so this IDE forgets them. */
+    fun dropLeases() = locks.dropAll()
+
+    /** Uploads the saved content of [path] again after a failed upload. */
+    fun retryUpload(path: String) = saver.retry(path)
+
+    /**
+     * Runs one full sync pass, then waits until the platform confirmed the uploads it started.
+     *
+     * @return [SyncResult.NotFinished] when [timeout] ends first or this session closes.
+     * @throws Exception when the platform cannot be reached.
+     */
+    suspend fun syncNow(timeout: Duration = Duration.INFINITE): SyncResult {
+        if (!work.accept()) return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
+        try {
+            withTimeoutOrNull(timeout) {
+                val failure = try {
+                    sync.syncNow()
+                    null
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e
+                }
+                // WHY: uploads that a save started before this pass still go on when the pass fails.
+                sync.awaitUploads()
+                if (failure != null) throw failure
+            } ?: return SyncResult.NotFinished(SyncResult.Reason.TIMEOUT)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // WHY: only the end of this session gives a result; the cancellation of the caller must go on.
+            currentCoroutineContext().ensureActive()
+            return SyncResult.NotFinished(SyncResult.Reason.CANCELLED)
+        }
+        val issues = unsyncedFiles()
+        return if (issues.isEmpty()) SyncResult.Completed else SyncResult.CompletedWithIssues(issues)
+    }
+
+    /** Compares all files soon, in the background. */
+    fun requestSync() = sync.requestSync()
+
+    /** All files whose local state is not on the platform, one issue for each path. */
+    fun unsyncedFiles(): List<SyncIssue> = sync.issues()
+
+    /** The local file of [path] exists, has a known platform version and is not in conflict. */
+    fun isDownloaded(path: String): Boolean {
+        val file = folder.resolve(path) ?: return false
+        return Files.isRegularFile(file) && bases.get(path) != null && !sync.isConflict(path)
+    }
+
+    /** The IDE saved [path], or something else wrote it. */
+    fun localChanged(path: String) = sync.localChanged(path)
+
+    /** The user created the folder [path] in the IDE. */
+    fun directoryCreated(path: String) = sync.directoryCreated(path)
+
+    /** The user deleted [path], a file or a folder, in the IDE. */
+    fun deleted(path: String) = sync.deleted(path)
+
+    /** The user moved or renamed [from], a file or a folder, to [to] in the IDE. */
+    fun moved(from: String, to: String) = sync.moved(from, to)
+
+    /** Resolves a conflict for the platform: its version replaces the local file. */
+    suspend fun usePlatformVersion(path: String) = sync.usePlatformVersion(path)
+
+    /** Resolves a conflict for the local file: the next upload replaces the platform version. */
+    suspend fun keepLocalVersion(path: String) = sync.keepLocalVersion(path)
+
+    /** Downloads files again that were deleted locally, but not on the platform. */
+    suspend fun restoreMissing(paths: Collection<String>) = sync.restoreMissing(paths)
+
+    /** Deletes files on the platform that the user deleted locally outside the IDE. */
+    suspend fun deleteMissing(paths: Collection<String>) = sync.deleteMissing(paths)
 
     // WHY: the sync reads the tree itself; if reading it started another pass, passes would never stop.
     private fun loadTree(): WorkspaceTree {

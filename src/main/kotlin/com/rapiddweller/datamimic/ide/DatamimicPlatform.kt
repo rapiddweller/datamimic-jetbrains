@@ -288,7 +288,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
      * signing in again; their leases cannot be renewed without a session and are dropped.
      */
     private fun onSessionExpired() {
-        openWorkspaces().forEach { it.locks.dropAll() }
+        openWorkspaces().forEach { it.dropLeases() }
         publishAuth(AuthState.SignedOut(SessionExpiredException().message))
     }
 

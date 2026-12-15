@@ -126,7 +126,7 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
                 val identity = FolderIdentity(origin, target.id, target.name)
                 val workspace = platform.workspace(target.id, folder, identity)
                 workspacePrepared = true
-                workspace.sync.syncNow()
+                workspace.syncNow()
                 try {
                     var warnings = emptyList<String>()
                     junieServer = platform.publishMcp(origin, target.id, projectRoot, completeSetup = false) { server ->

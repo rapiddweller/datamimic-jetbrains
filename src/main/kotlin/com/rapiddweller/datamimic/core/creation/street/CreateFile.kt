@@ -152,7 +152,7 @@ fun withEmbeddedFiles(fields: List<Field>, values: Map<String, String>): Map<Str
 suspend fun pullCreated(paths: List<String>, session: WorkspaceSession): CreatedFiles {
     try {
         withContext(Dispatchers.IO) { session.refreshTree() }
-        session.sync.syncNow()
+        session.syncNow()
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
@@ -161,9 +161,6 @@ suspend fun pullCreated(paths: List<String>, session: WorkspaceSession): Created
     return paths.map { CreatedFile(it, localFile(session, it)) }
 }
 
-// WHY: a sync pass collects file problems and does not throw, so only the file and its base prove the pull.
-private fun localFile(session: WorkspaceSession, path: String): Path? {
-    val file = session.folder.resolve(path) ?: return null
-    val pulled = Files.isRegularFile(file) && session.bases.get(path) != null && !session.sync.isConflict(path)
-    return file.takeIf { pulled }
-}
+// WHY: the sync result lists problems of all files; only the file and its platform version prove the pull of this one.
+private fun localFile(session: WorkspaceSession, path: String): Path? =
+    session.folder.resolve(path)?.takeIf { session.isDownloaded(path) }
