@@ -6,6 +6,10 @@
 
 - Replace the MCP token when the project role changes. Before, the plugin continued to publish a token with the earlier role until the token was near its expiry. A secret that an earlier version stored has no role, so the plugin replaces it once.
 - Tell the user when a disconnect leaves a token in an agent configuration. This occurs when the file is a symbolic link, when Git tracks it, or when it changed after the plugin wrote it. Before, the plugin kept the file without a message. The same message now also shows when the cleanup after a failed project open fails.
+- Do not start a generation when the sync before it fails or does not finish. Before, the run started without a warning, also when the platform had old files. Now the dialog *Generation Not Started* tells the reason. The sync can take 60 seconds; an upload that takes longer than 15 seconds shows in the confirmation.
+- Show each file that is not on the platform with its issue before a generation: a conflict, an upload that is not confirmed, a file deleted here, or a failed sync. Before, the dialog showed conflicts and uploads only. The dialog lists 20 files and counts the others.
+- Prepare a generation again when a file gets a new issue or the session changes while the confirmation is open. The answer of the user then applies to the files that the run uses.
+- Tell in the console of a DATAMIMIC run configuration when the generation did not start, for example after *Cancel* in the confirmation. Before, the console showed "Starting … generation…" after the process ended.
 
 ## [0.7.0]
 

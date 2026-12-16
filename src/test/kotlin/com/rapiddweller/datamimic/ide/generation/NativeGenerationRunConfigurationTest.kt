@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.jdom.Element
 import java.net.http.HttpClient
+import javax.swing.JLabel
 
 class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
     private var fakePlatform: FakePlatform? = null
@@ -197,6 +198,22 @@ class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
 
         assertEquals(1, cancels)
         assertTrue(handler.isProcessTerminated)
+        scope.cancel()
+    }
+
+    fun `test console tells when the generation did not start`() {
+        val scope = CoroutineScope(SupervisorJob())
+        val handler = ServerGenerationProcessHandler({}, {}) { _, _ -> cancelled++ }
+        val console = NativeGenerationConsole(project, "Payments", scope, handler)
+        handler.startNotify()
+
+        handler.rejected()
+        console.notStarted()
+
+        assertEquals("The Payments generation did not start.", console.components.filterIsInstance<JLabel>().single().text)
+        assertTrue(handler.isProcessTerminated)
+        assertEquals(0, cancelled)
+        console.dispose()
         scope.cancel()
     }
 

@@ -356,9 +356,16 @@ internal class NativeGenerationConsole(
     private var detached = false
     private var view: RunResultView? = null
     private var pendingStopError: Throwable? = null
+    private val status = JLabel("Starting $projectName generation…")
 
     init {
-        add(JLabel("Starting $projectName generation…"), BorderLayout.NORTH)
+        add(status, BorderLayout.NORTH)
+    }
+
+    /** The run did not start, so no result view comes. Call on the UI thread. */
+    fun notStarted() {
+        if (detached || view != null) return
+        status.text = "The $projectName generation did not start."
     }
 
     fun attach(run: GenerationRun): Boolean {

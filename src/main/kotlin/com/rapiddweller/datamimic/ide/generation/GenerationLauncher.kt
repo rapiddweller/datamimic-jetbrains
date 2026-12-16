@@ -8,20 +8,32 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.platform.ide.progress.withBackgroundProgress
+import com.rapiddweller.datamimic.core.generation.GenerationReadiness
 import com.rapiddweller.datamimic.core.generation.GenerationRun
+import com.rapiddweller.datamimic.core.generation.GenerationStart
 import com.rapiddweller.datamimic.core.generation.TaskType
+import com.rapiddweller.datamimic.core.generation.generationErrorText
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
-import com.rapiddweller.datamimic.ide.AuthState
+import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
-import com.rapiddweller.datamimic.ide.platformSession
 import com.rapiddweller.datamimic.ide.editing.flushPlatformEdits
+import com.rapiddweller.datamimic.ide.platformSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-/** The one save, sync, warning and dispatch flow for tool-window and native generations. */
+/** A file change or a new session before the start makes a new preparation; after this many the user must try again. */
+private const val MAX_PREPARATIONS = 3
+
+/** The most files that the confirmation lists by name. */
+private const val MAX_LISTED_FILES = 20
+
+/**
+ * The one flow of the IDE for tool-window and native generations: save, prepare, ask, start. The decision and the
+ * dispatch are in [com.rapiddweller.datamimic.core.generation.GenerationService]; this function shows the dialogs and
+ * the progress.
+ */
 internal fun startGeneration(
     project: Project,
     identity: FolderIdentity,
@@ -33,39 +45,77 @@ internal fun startGeneration(
 ) {
     scope.launch(Dispatchers.EDT) {
         try {
-            if (!shouldStart()) return@launch rejected()
-            val notOnPlatform = flushPlatformEdits(project, platformSession(project, identity))
-            if (notOnPlatform.isNotEmpty() && Messages.showOkCancelDialog(
-                    project,
-                    "These files have changes that are not on the platform, so the run would not use them:\n" + notOnPlatform.sorted().joinToString("\n"),
-                    "Generate Data",
-                    "Generate Anyway",
-                    Messages.getCancelButton(),
-                    Messages.getWarningIcon(),
-                ) != Messages.OK
-            ) return@launch rejected()
-            if (!shouldStart()) return@launch rejected()
-            platformSession(project, identity)
-            val platform = DatamimicPlatform.getInstance()
-            val auth = platform.state.value as? AuthState.SignedIn ?: error("Sign in before starting generation.")
-            val generation = platform.generation.boundTo(identity.origin)
-            val startedAt = System.currentTimeMillis()
-            val dispatch = withBackgroundProgress(project, "Starting data generation for ${identity.projectName}") {
-                withContext(Dispatchers.IO) { generation.dispatch(identity.projectId, taskType) }
+            val service = DatamimicPlatform.getInstance().generationService
+            repeat(MAX_PREPARATIONS) {
+                if (!shouldStart()) return@launch rejected()
+                val workspace = platformSession(project, identity)
+                val preparation = flushPlatformEdits(project) { service.prepare(workspace, identity) }
+                val confirmed = when (val readiness = preparation.readiness) {
+                    GenerationReadiness.Ready -> false
+                    is GenerationReadiness.Blocked -> {
+                        Messages.showErrorDialog(project, readiness.reason, "Generation Not Started")
+                        return@launch rejected()
+                    }
+                    is GenerationReadiness.RequiresConfirmation -> {
+                        if (!confirm(project, readiness.issues)) return@launch rejected()
+                        true
+                    }
+                }
+                if (!shouldStart()) return@launch rejected()
+                // WHY: the window can close and open the project while the dialog is open. A new session has other files.
+                if (platformSession(project, identity) !== workspace) return@repeat
+                val start = withBackgroundProgress(project, "Starting data generation for ${identity.projectName}") {
+                    service.start(preparation, taskType, confirmed)
+                }
+                when (start) {
+                    is GenerationStart.Started -> {
+                        if (!acceptRun(start.run)) start.run.close()
+                        return@launch
+                    }
+                    GenerationStart.SessionEnded -> return@launch rejected()
+                    is GenerationStart.Stale -> Unit
+                }
             }
-            val run = GenerationRun(generation, identity.projectId, dispatch.taskId, startedAt)
-            run.awaitVisibility()
-            if (platform.state.value != auth) {
-                run.close()
-                return@launch rejected()
-            }
-            if (!acceptRun(run)) run.close()
+            Messages.showErrorDialog(
+                project,
+                "The files changed again while the plugin prepared the run. Wait until the file changes stop, then try again.",
+                "Generation Not Started",
+            )
+            rejected()
         } catch (e: CancellationException) {
             rejected()
             throw e
         } catch (e: Exception) {
-            Messages.showErrorDialog(project, e.message ?: e.javaClass.simpleName, "Generation Failed")
+            Messages.showErrorDialog(project, generationErrorText(e), "Generation Failed")
             rejected()
         }
     }
+}
+
+private fun confirm(project: Project, issues: List<SyncIssue>): Boolean = Messages.showOkCancelDialog(
+    project,
+    confirmationText(issues),
+    "Generate Data",
+    "Generate Anyway",
+    Messages.getCancelButton(),
+    Messages.getWarningIcon(),
+) == Messages.OK
+
+/** The question of the confirmation dialog: one line for each file, with its issue. */
+internal fun confirmationText(issues: List<SyncIssue>): String {
+    val lines = issues.sortedBy { it.path }.take(MAX_LISTED_FILES).map { "${it.path}: ${issueText(it)}" }
+    val more = issues.size - lines.size
+    return buildString {
+        append("The platform does not have the local state of these files. The run uses the platform version of each file.\n\n")
+        append(lines.joinToString("\n"))
+        if (more > 0) append("\n… and $more more")
+    }
+}
+
+private fun issueText(issue: SyncIssue): String = when (issue) {
+    is SyncIssue.Conflict -> "changed here and on the platform"
+    is SyncIssue.UnconfirmedUpload -> "the upload is not confirmed"
+    is SyncIssue.MissingLocally -> "deleted here, but still on the platform"
+    is SyncIssue.NotSyncable -> "this computer cannot store the platform file"
+    is SyncIssue.Failed -> "the sync failed (${issue.message})"
 }

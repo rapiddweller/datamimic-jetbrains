@@ -36,9 +36,7 @@ import com.rapiddweller.datamimic.core.workspace.FileNotice
 import com.rapiddweller.datamimic.core.workspace.OwnerRelation
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.StreamState
-import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.core.workspace.UploadFailure
-import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import com.rapiddweller.datamimic.core.workspace.WriteAccess
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
 import com.rapiddweller.datamimic.ide.SyncedFile
@@ -50,7 +48,6 @@ import kotlinx.coroutines.withContext
 import java.nio.file.Path
 import java.util.function.Function
 import javax.swing.JComponent
-import kotlin.time.Duration.Companion.milliseconds
 
 /** What the editor banners of one IDE window offer for synced files. */
 @Service(Service.Level.PROJECT)
@@ -265,27 +262,12 @@ class ProjectFolderExcludePolicy(private val project: Project) : DirectoryIndexE
     }
 }
 
-private const val UPLOAD_WAIT_MS = 15_000L
-
 /**
- * Saves every open document, syncs the folder and waits briefly until the platform has the changes. Call on the UI
- * thread before something runs on the platform's copy of the files.
- *
- * @return the files whose local state is still not on the platform, conflicts included.
+ * Saves every open document, then runs [sync] with a modal progress. Call on the UI thread before something runs on
+ * the platform's copy of the files. [sync] decides what a failure means; this function does not catch it.
  */
-internal fun flushPlatformEdits(project: Project, session: WorkspaceSession): Set<String> {
+internal fun <T> flushPlatformEdits(project: Project, sync: suspend () -> T): T {
     FileDocumentManager.getInstance().saveAllDocuments()
-    runWithModalProgressBlocking(project, "Saving DATAMIMIC files to the platform") {
-        // WHY: agents write files the IDE may not have noticed yet; a pass reads the disk itself.
-        try {
-            session.syncNow(UPLOAD_WAIT_MS.milliseconds)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            // The unsaved paths below tell the caller this sync did not finish.
-        }
-    }
-    return session.unsyncedFiles()
-        .filter { it is SyncIssue.Conflict || it is SyncIssue.UnconfirmedUpload }
-        .mapTo(mutableSetOf()) { it.path }
+    // WHY: agents write files that the IDE did not see yet; a sync pass reads the disk itself.
+    return runWithModalProgressBlocking(project, "Saving DATAMIMIC files to the platform") { sync() }
 }

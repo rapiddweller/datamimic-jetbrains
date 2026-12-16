@@ -56,6 +56,12 @@ class FakePlatform : AutoCloseable {
     var generationPreview = "{\"preview\":[]}"
     var generationSearchResponse: String? = null
     var generationHistoryStatus = 200
+
+    /** The status of each generate request; 202 starts task `generation-1`. */
+    @Volatile var generationDispatchStatus = 202
+
+    /** Runs while the platform handles a generate request, before it answers. */
+    @Volatile var onGenerate: () -> Unit = {}
     var generationHistoryResponse = """{"data":[],"meta":{"pagination":{"current_page":1,"total_pages":0}}}"""
     var failingGenerationLogReads = 0
     var failingGenerationPreviewReads = 0
@@ -384,6 +390,8 @@ class FakePlatform : AutoCloseable {
         }
         authenticated("/api/v2/projects/p1/generate") { exchange ->
             generationRequests += exchange.body()
+            onGenerate()
+            if (generationDispatchStatus != 202) return@authenticated exchange.error(generationDispatchStatus, "GENERATION_REFUSED", "The platform refused the task.")
             exchange.respond(202, """{"returncode":3,"task_id":"generation-1"}""")
         }
         authenticated("/api/v2/projects/p1/tasks/search") { exchange ->
