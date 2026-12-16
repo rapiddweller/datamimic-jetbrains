@@ -22,7 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
-/** A file change during each confirmation starts a new preparation; after this many the user must try again. */
+/** A file change or a new session before the start makes a new preparation; after this many the user must try again. */
 private const val MAX_PREPARATIONS = 3
 
 /** The most files that the confirmation lists by name. */
@@ -49,19 +49,22 @@ internal fun startGeneration(
                 if (!shouldStart()) return@launch rejected()
                 val workspace = platformSession(project, identity)
                 val preparation = flushPlatformEdits(project) { service.prepare(workspace, identity) }
-                when (val readiness = preparation.readiness) {
-                    GenerationReadiness.Ready -> Unit
+                val confirmed = when (val readiness = preparation.readiness) {
+                    GenerationReadiness.Ready -> false
                     is GenerationReadiness.Blocked -> {
                         Messages.showErrorDialog(project, readiness.reason, "Generation Not Started")
                         return@launch rejected()
                     }
-                    is GenerationReadiness.RequiresConfirmation -> if (!confirm(project, readiness.issues)) return@launch rejected()
+                    is GenerationReadiness.RequiresConfirmation -> {
+                        if (!confirm(project, readiness.issues)) return@launch rejected()
+                        true
+                    }
                 }
                 if (!shouldStart()) return@launch rejected()
-                // WHY: the window can close the project or switch it while the dialog is open.
-                platformSession(project, identity)
+                // WHY: the window can close and open the project while the dialog is open. A new session has other files.
+                if (platformSession(project, identity) !== workspace) return@repeat
                 val start = withBackgroundProgress(project, "Starting data generation for ${identity.projectName}") {
-                    service.start(preparation, taskType, confirmed = true)
+                    service.start(preparation, taskType, confirmed)
                 }
                 when (start) {
                     is GenerationStart.Started -> {
@@ -74,7 +77,7 @@ internal fun startGeneration(
             }
             Messages.showErrorDialog(
                 project,
-                "The files changed again while the run was prepared. Wait until the file changes stop, then try again.",
+                "The files changed again while the plugin prepared the run. Wait until the file changes stop, then try again.",
                 "Generation Not Started",
             )
             rejected()

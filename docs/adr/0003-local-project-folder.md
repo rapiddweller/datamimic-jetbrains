@@ -61,6 +61,9 @@ flowchart LR
   IDE's safe-write files (`*.tmp`, `*~`).
 - **Generate Data** and the native Run Configuration share one flow: they sync the folder first (agents write files
   the IDE may not have noticed) and warn about files that are not on the platform, conflicts included.
+  `GenerationService` (`core/generation`) decides: a sync that fails or does not finish in 60 s blocks the run; files
+  with issues need a confirmation; files that this computer cannot store do not count. A preparation that gets new
+  issues or a new session before the start is prepared again (#84).
 - **Read-only platform files** (shared from global projects) are written read-only and restored if changed.
 - **Safety at the boundary.** Platform paths are checked segment by segment, must stay inside the folder and must
   not pass through a link. Names that differ only in case are skipped and reported.

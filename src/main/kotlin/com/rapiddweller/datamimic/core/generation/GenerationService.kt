@@ -158,9 +158,12 @@ class GenerationService(
             return GenerationStart.Stale(StaleReason.FILES_CHANGED)
         }
         val identity = preparation.identity
-        val generation = api.boundTo(identity.origin)
         val startedAt = now()
-        val dispatch = withContext(Dispatchers.IO) { generation.dispatch(identity.projectId, taskType) }
+        // WHY: the first read of the session can read the credential store of the OS, which is slow.
+        val (generation, dispatch) = withContext(Dispatchers.IO) {
+            val generation = api.boundTo(identity.origin)
+            generation to generation.dispatch(identity.projectId, taskType)
+        }
         val run = GenerationRun(generation, identity.projectId, dispatch.taskId, startedAt)
         run.awaitVisibility()
         if (currentSession() != preparation.session) {

@@ -44,7 +44,8 @@ class GenerationServiceTest {
     private val transport = PlatformHttp(http, sessions, "binding-1")
     private val identity = FolderIdentity(platform.origin, "p1", "Demo")
 
-    /** The value that the IDE gives as the signed-in session. */
+    /** The value that the IDE gives as the signed-in session. The thread of the fake platform can change it. */
+    @Volatile
     private var session: Any? = "session-1"
     private val service = GenerationService(GenerationApi(transport), now = { 100 }) { session }
 
@@ -133,6 +134,7 @@ class GenerationServiceTest {
             assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         }
         assertTrue((prepare(files(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT))).readiness as GenerationReadiness.Blocked).reason.contains("60 s"))
+        assertTrue((prepare(files(SyncResult.NotFinished(SyncResult.Reason.CANCELLED))).readiness as GenerationReadiness.Blocked).reason.contains("project closed"))
         assertTrue(platform.generationRequests.isEmpty())
     }
 
@@ -207,11 +209,21 @@ class GenerationServiceTest {
 
     @Test
     fun `a session change during the dispatch closes the run but keeps the task`() {
-        var reads = 0
-        val changing = GenerationService(GenerationApi(transport)) { if (++reads <= 2) "session-1" else "session-2" }
-        val preparation = runBlocking { changing.prepare(identity, files(SyncResult.Completed)) }
+        val preparation = prepare(files(SyncResult.Completed))
+        platform.onGenerate = { session = "session-2" }
 
-        assertSame(GenerationStart.SessionEnded, runBlocking { changing.start(preparation, TaskType.STANDARD, confirmed = false) })
+        assertSame(GenerationStart.SessionEnded, start(preparation))
+        assertEquals(1, platform.generationRequests.size)
+    }
+
+    @Test
+    fun `a refused dispatch goes to the caller and uses up the preparation`() {
+        val preparation = prepare(files(SyncResult.Completed))
+        platform.generationDispatchStatus = 409
+
+        assertThrows(Exception::class.java) { start(preparation) }
+        platform.generationDispatchStatus = 202
+        assertThrows(IllegalArgumentException::class.java) { start(preparation) }
         assertEquals(1, platform.generationRequests.size)
     }
 
