@@ -15,7 +15,6 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectCloseListener
-import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -23,17 +22,16 @@ import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import com.intellij.util.EnvironmentUtil
 import com.rapiddweller.datamimic.core.PlatformOrigin
-import com.rapiddweller.datamimic.core.mcp.AgentConnection
 import com.rapiddweller.datamimic.core.mcp.AiAssistantAgent
 import com.rapiddweller.datamimic.core.mcp.ClaudeCodeAgent
 import com.rapiddweller.datamimic.core.mcp.GitIgnore
 import com.rapiddweller.datamimic.core.mcp.JunieAgent
 import com.rapiddweller.datamimic.core.mcp.McpAgent
-import com.rapiddweller.datamimic.core.mcp.McpRenewalSchedule
-import com.rapiddweller.datamimic.core.mcp.McpServer
 import com.rapiddweller.datamimic.core.mcp.Publication
 import com.rapiddweller.datamimic.core.process.findOnPath
-import com.rapiddweller.datamimic.core.workspace.FolderClaimException
+import com.rapiddweller.datamimic.core.project.ProjectEvent
+import com.rapiddweller.datamimic.core.project.ProjectLifecycle
+import com.rapiddweller.datamimic.core.project.ProjectWindow
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
@@ -41,21 +39,19 @@ import com.rapiddweller.datamimic.core.workspace.WorkspaceUpdate
 import com.rapiddweller.datamimic.ide.editing.PlatformEditors
 import com.rapiddweller.datamimic.ide.generation.ensureNativeRunConfiguration
 import java.nio.file.Path
-import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The platform project this IDE window is the local copy of, like the one open project in the platform UI. The
  * window's folder names it ([ProjectFolder.identity]); a window without one is an ordinary project and stays
- * unconnected. It scopes the synced files, edit locks, live updates and the MCP server the window's IDE agents use.
+ * unconnected. [ProjectLifecycle] connects and closes it; this service only shows what happens: notifications, the
+ * missing-files dialog and the editor banners.
  */
 @Service(Service.Level.PROJECT)
 class ActiveProject(private val project: Project, private val scope: CoroutineScope) : Disposable {
@@ -66,51 +62,27 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** Which platform project [folder] is a copy of. */
     val identity: FolderIdentity? = folder?.identity()
 
-    private val connection = AgentConnection(
-        activate = { platform.activate(it, checkNotNull(folder)) },
-        deactivate = platform::deactivate,
-        server = { projectId, publish -> platform.publishMcp(checkNotNull(identity).origin, projectId, checkNotNull(folder).root, publish = publish) },
-        agents = ::agents,
-        cleanupFailed = { failures ->
-            // WHY: this also runs while the window closes, so the notification must not depend on the project.
-            group().createNotification(
-                "DATAMIMIC could not remove the MCP configuration of these agents. " +
-                    "Their configuration can still contain a project token until it expires. Remove it manually:\n" +
-                    failures.joinToString("\n"),
-                NotificationType.WARNING,
-            ).notify(null)
-        },
-    )
-    private var renewal: Job? = null
-    private val renewalSchedule = McpRenewalSchedule()
-    private var reconnect: Job? = null
+    /** This window as the lifecycle sees it, or null for a window that is not a DATAMIMIC project folder. */
+    private val window: ProjectWindow? = if (folder != null && identity != null) Window(identity, folder) else null
     private var updates: Job? = null
+    private var watched: WorkspaceSession? = null
     private var missingNotice: Notification? = null
     private var otherPlatformNotified = false
 
-    init {
-        if (identity != null) {
-            scope.launch {
-                platform.state.collect { auth ->
-                    when (auth) {
-                        is AuthState.SignedIn -> if (auth.origin == identity.origin) {
-                            connectOrNotify(identity)
-                        } else {
-                            reconnect?.cancel()
-                            renewal?.cancel()
-                            renewalSchedule.reset()
-                            withContext(Dispatchers.IO) { connection.leave() }
-                            notifyOtherPlatform(identity)
-                        }
-                        // WHY: an expired session keeps the folder's sync state, so local edits upload after signing in again.
-                        is AuthState.SignedOut -> {
-                            renewal?.cancel()
-                            renewalSchedule.reset()
-                            withContext(Dispatchers.IO) { connection.unregisterAgents() }
-                        }
-                        AuthState.Unknown -> Unit
+    private inner class Window(override val identity: FolderIdentity, override val folder: ProjectFolder) : ProjectWindow {
+        override fun agents(): List<McpAgent> = windowAgents(folder.root)
+
+        override fun report(event: ProjectEvent) {
+            when (event) {
+                is ProjectEvent.Connected -> {
+                    watch(event.session)
+                    reportPublication(identity, event.publication)
+                    if (event.renewalStopped) {
+                        notify("Automatic MCP renewal has stopped. Reconnect after you resolve the reported error.", NotificationType.WARNING)
                     }
                 }
+                is ProjectEvent.ActivationFailed -> notify(event.message, NotificationType.ERROR)
+                ProjectEvent.OtherPlatform -> notifyOtherPlatform(identity)
             }
         }
     }
@@ -118,63 +90,26 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** The window's platform session while it is connected. */
     fun session(): WorkspaceSession? = identity?.let { platform.existingWorkspace(it.projectId) }
 
-    /** Before signing out: disconnects the agents and releases their locks while the session still exists. */
-    suspend fun disconnectForSignOut() {
-        renewal?.cancel()
-        withContext(Dispatchers.IO) {
-            connection.leave()
-        }
+    /** When the window opens: connects it now, or after the user signs in to the platform of its folder. */
+    internal suspend fun open() {
+        window?.let { platform.lifecycle.activate(it) }
     }
 
-    /** UI thread, while the window closes: remove agent configuration when the window closes. */
+    /** UI thread, while the window closes: the lifecycle removes the agent configuration, at most [CLOSE_TIMEOUT_MS]. */
     internal fun leaveOnClose() {
-        renewal?.cancel()
+        val window = window ?: return
         runWithModalProgressBlocking(project, "Disconnecting DATAMIMIC agents") {
             withTimeoutOrNull(CLOSE_TIMEOUT_MS) {
-                withContext(Dispatchers.IO) {
-                    connection.leave()
-                }
+                platform.lifecycle.deactivate(window)
             }
         }
     }
 
-    private suspend fun connect(target: FolderIdentity) {
-        if (renewal != coroutineContext[Job]) renewal?.cancel()
-        val publication = withContext(Dispatchers.IO) { connection.connect(target.projectId) }
-        session()?.let(::watch)
-        val wait = renewalSchedule.next(publication)
-        report(target, publication)
-        if (wait == null) {
-            if (publication.failures.isNotEmpty()) notify("Automatic MCP renewal has stopped. Reconnect after you resolve the reported error.", NotificationType.WARNING)
-            return
-        }
-        renewal = scope.launch {
-            delay(wait.toMillis())
-            if (connection.activeProjectId == target.projectId) connect(target)
-        }
-    }
-
-    private fun reconnectWhenDrained(target: FolderIdentity) {
-        if (reconnect?.isActive == true) return
-        reconnect = scope.launch {
-            platform.workspaceShutdown(target.projectId)?.await()
-            val signedIn = platform.state.value as? AuthState.SignedIn ?: return@launch
-            if (signedIn.origin == target.origin) connectOrNotify(target)
-        }
-    }
-
-    private suspend fun connectOrNotify(target: FolderIdentity) {
-        try {
-            connect(target)
-        } catch (e: FolderClaimException) {
-            notify(e.message ?: e.javaClass.simpleName, NotificationType.ERROR)
-        } catch (e: IllegalStateException) {
-            reconnectWhenDrained(target)
-        }
-    }
-
     /** Shows what the sync reports; a new session after signing in again replaces the old one's watcher. */
+    @Synchronized
     private fun watch(session: WorkspaceSession) {
+        if (watched === session && updates?.isActive == true) return
+        watched = session
         updates?.cancel()
         updates = scope.launch(Dispatchers.EDT) {
             session.updates.collect { update ->
@@ -232,7 +167,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
         notify("This folder belongs to ${target.origin.value}. Sign in there to sync ${target.projectName}.", NotificationType.WARNING)
     }
 
-    private fun report(target: FolderIdentity, publication: Publication) {
+    private fun reportPublication(target: FolderIdentity, publication: Publication) {
         if (publication.connected.isNotEmpty()) {
             notify(
                 "${target.projectName} is connected to ${publication.connected.joinToString()}. " +
@@ -249,19 +184,14 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     }
 
     /** IDE agents of this window that can be connected automatically. */
-    private fun agents(): List<McpAgent> {
-        val projectDir = folder?.root ?: return emptyList()
-        if (identity == null) return emptyList()
-        return discoverSessionAgents(projectDir, EnvironmentUtil.getValue("PATH")) + buildList {
-            add(JunieAgent(
-                projectDir,
-                GitIgnore(projectDir, findOnPath("git", EnvironmentUtil.getValue("PATH"))),
-                filesChanged = { refreshJunieFiles(projectDir) },
-            ))
+    private fun windowAgents(projectDir: Path): List<McpAgent> {
+        val path = EnvironmentUtil.getValue("PATH")
+        return discoverSessionAgents(projectDir, path) + buildList {
+            add(junieAgent(projectDir, path, filesChanged = { refreshJunieFiles(projectDir) }))
             if (project.service<AiAssistantSettings>().publishMcp) {
                 add(AiAssistantAgent(
                     projectDir,
-                    GitIgnore(projectDir, findOnPath("git", EnvironmentUtil.getValue("PATH"))),
+                    GitIgnore(projectDir, findOnPath("git", path)),
                     filesChanged = { refreshAiAssistantFiles(projectDir) },
                 ))
             }
@@ -271,10 +201,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** Re-publishes the active token after the project setting adds or removes AI Assistant. */
     internal fun refreshAiAssistant() {
         val target = identity ?: return
-        if (connection.activeProjectId != target.projectId) return
-        scope.launch {
-            connect(target)
-        }
+        platform.lifecycle.refreshAgents(target.projectId)
     }
 
     private fun group() = NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
@@ -283,8 +210,9 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
 
     /** Only reached without [leaveOnClose], e.g. when the plugin is unloaded: best effort on the app scope. */
     override fun dispose() {
+        val window = window ?: return
         platform.scope.launch(Dispatchers.IO) {
-            connection.leave()
+            platform.lifecycle.deactivate(window)
         }
     }
 
@@ -331,20 +259,9 @@ internal fun discoverSessionAgents(projectDir: Path, path: String?): List<McpAge
     findOnPath("claude", path)?.let { add(ClaudeCodeAgent(it, projectDir)) }
 }
 
-internal fun registerJunieProject(projectDir: Path, path: String?, server: McpServer): List<String> =
-    JunieAgent(
-        projectDir,
-        GitIgnore(projectDir, findOnPath("git", path)),
-    ).register(server)
-
-internal fun unregisterJunieProject(projectDir: Path, path: String?, server: McpServer) {
-    JunieAgent(
-        projectDir,
-        GitIgnore(projectDir, findOnPath("git", path)),
-        managedServer = server,
-        filesChanged = { refreshJunieFiles(projectDir) },
-    ).unregister()
-}
+/** Junie for the folder [projectDir]; [path] finds Git, so the token-bearing files stay out of the repository. */
+internal fun junieAgent(projectDir: Path, path: String?, filesChanged: () -> Unit = {}): JunieAgent =
+    JunieAgent(projectDir, GitIgnore(projectDir, findOnPath("git", path)), filesChanged = filesChanged)
 
 internal fun refreshJunieFiles(projectDir: Path) {
     refreshAgentFiles(projectDir, listOf(JunieAgent.CONFIG_PATH, JunieAgent.EXCLUSIVE_GUIDANCE_PATH, JunieAgent.ROUTING_RULE_PATH))
@@ -362,49 +279,14 @@ private fun refreshAgentFiles(projectDir: Path, paths: List<String>) {
     VfsUtil.markDirtyAndRefresh(false, true, true, *known.toTypedArray())
 }
 
-/** Every connected IDE window, so signing out can disconnect them while the session still exists. */
-internal suspend fun disconnectAllWindowsForSignOut() {
-    // WHY: serviceIfCreated, so signing out never creates and connects a window that was not connected.
-    ProjectManager.getInstance().openProjects.mapNotNull { it.serviceIfCreated<ActiveProject>() }.forEach { it.disconnectForSignOut() }
-}
-
 /** Connects a DATAMIMIC project folder when its window opens, without waiting for the tool window. */
 class ActiveProjectStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
-        val base = project.basePath ?: return
-        val root = Path.of(base)
-        val identity = ProjectFolder(root).identity() ?: return
-        val platform = DatamimicPlatform.getInstance()
-        val warnings = try {
-            when (val auth = platform.state.first { it != AuthState.Unknown }) {
-                is AuthState.SignedIn -> if (auth.origin == identity.origin) {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            var result = emptyList<String>()
-                            platform.publishMcp(identity.origin, identity.projectId, root, completeSetup = false) { server ->
-                                result = registerJunieProject(root, EnvironmentUtil.getValue("PATH"), server)
-                            }
-                            result
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        listOf("Junie MCP: ${e.message ?: e.javaClass.simpleName}")
-                    }
-                } else {
-                    emptyList()
-                }
-                else -> emptyList()
-            }
-        } finally {
-            refreshJunieFiles(root)
-        }
-        if (warnings.isNotEmpty()) {
-            NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
-                .createNotification("Junie setup incomplete", warnings.joinToString("\n"), NotificationType.WARNING)
-                .notify(project)
-        }
-        project.activeProject()
+        val active = project.activeProject()
+        val identity = active.identity ?: return
+        // WHY: the lifecycle knows the session only after the platform restored it.
+        DatamimicPlatform.getInstance().state.first { it != AuthState.Unknown }
+        active.open()
         ensureNativeRunConfiguration(project, identity)
     }
 }

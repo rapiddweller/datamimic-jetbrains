@@ -6,8 +6,6 @@ package com.rapiddweller.datamimic.ide
 
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.impl.ProjectUtil
-import com.intellij.notification.NotificationGroupManager
-import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.EDT
@@ -21,15 +19,12 @@ import com.intellij.platform.ide.progress.withModalProgress
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.EnvironmentUtil
 import com.rapiddweller.datamimic.core.PlatformProject
-import com.rapiddweller.datamimic.core.mcp.McpServer
+import com.rapiddweller.datamimic.core.project.OpenPreparation
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
-import com.rapiddweller.datamimic.core.workspace.SyncIssue
-import com.rapiddweller.datamimic.core.workspace.SyncResult
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -114,58 +109,36 @@ internal suspend fun signInInteractively(project: Project?): Boolean {
 internal suspend fun openPlatformProject(project: Project?, target: PlatformProject) {
     val platform = DatamimicPlatform.getInstance()
     val origin = (platform.state.value as? AuthState.SignedIn)?.origin ?: return
-    var junieServer: McpServer? = null
-    var root: Path? = null
-    var workspacePrepared = false
+    var prepared = false
     var projectOpened = false
-    var unconfirmed = emptyList<String>()
     try {
         val projectRoot = ProjectFolder.locationFor(PROJECTS_HOME, origin, target)
-        root = projectRoot
         if (ProjectUtil.findAndFocusExistingProjectForPath(projectRoot) != null) return
-        val junieWarnings = withModalProgress(owner(project), "Downloading ${target.name}", Cancellation.cancellable()) {
-            withContext(Dispatchers.IO) {
-                val folder = ProjectFolder(projectRoot)
-                val identity = FolderIdentity(origin, target.id, target.name)
-                val workspace = platform.workspace(target.id, folder, identity)
-                workspacePrepared = true
-                when (val sync = workspace.syncNow()) {
-                    SyncResult.Completed -> Unit
-                    is SyncResult.CompletedWithIssues ->
-                        unconfirmed = sync.issues.filterIsInstance<SyncIssue.UnconfirmedUpload>().map { it.path }
-                    // WHY: the session closed, for example after a sign-out. The finally block below removes the workspace.
-                    is SyncResult.NotFinished -> {
-                        LOG.info("Opening ${target.id} stopped: the sync did not finish (${sync.reason})")
-                        return@withContext null
-                    }
-                }
-                try {
-                    var warnings = emptyList<String>()
-                    junieServer = platform.publishMcp(origin, target.id, projectRoot, completeSetup = false) { server ->
-                        warnings = registerJunieProject(projectRoot, EnvironmentUtil.getValue("PATH"), server)
-                    }
-                    warnings
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    LOG.warn("Preparing Junie for ${target.id} failed", e)
-                    listOf("Junie MCP: ${e.message ?: e.javaClass.simpleName}")
-                }
-            }
-        } ?: return
+        val preparation = withModalProgress(owner(project), "Downloading ${target.name}", Cancellation.cancellable()) {
+            platform.lifecycle.prepareOpen(
+                FolderIdentity(origin, target.id, target.name),
+                ProjectFolder(projectRoot),
+                junieAgent(projectRoot, EnvironmentUtil.getValue("PATH")),
+            )
+        }
+        val ready = when (preparation) {
+            is OpenPreparation.Stopped -> return LOG.info("Opening ${target.id} stopped: the sync did not finish (${preparation.reason})")
+            is OpenPreparation.Prepared -> preparation
+        }
+        prepared = true
         val openedProject = openDownloadedProject(projectRoot)
             ?: throw IllegalStateException("The IDE did not open the downloaded DATAMIMIC project.")
         projectOpened = true
-        if (unconfirmed.isNotEmpty()) {
+        if (ready.unconfirmed.isNotEmpty()) {
             Messages.showWarningDialog(
                 openedProject,
                 "The platform did not confirm the upload of these files yet. The upload continues in the background. " +
-                    "A failed upload shows in the editor of the file.\n\n" + unconfirmed.joinToString("\n"),
+                    "A failed upload shows in the editor of the file.\n\n" + ready.unconfirmed.joinToString("\n"),
                 "Upload Not Confirmed",
             )
         }
-        if (junieWarnings.isNotEmpty()) {
-            Messages.showWarningDialog(openedProject, junieWarnings.joinToString("\n"), "Junie Setup Incomplete")
+        if (ready.junieProblems.isNotEmpty()) {
+            Messages.showWarningDialog(openedProject, ready.junieProblems.joinToString("\n"), "Junie Setup Incomplete")
         }
     } catch (e: CancellationException) {
         throw e
@@ -173,23 +146,8 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
         LOG.warn("Downloading ${target.id} failed: $e")
         return Messages.showErrorDialog(project, e.message ?: e.javaClass.simpleName, "Cannot Open Project")
     } finally {
-        if (workspacePrepared && !projectOpened) withContext(NonCancellable + Dispatchers.IO) {
-            junieServer?.let { server ->
-                runCatching { unregisterJunieProject(checkNotNull(root), EnvironmentUtil.getValue("PATH"), server) }
-                    .onFailure {
-                        LOG.warn("Cleaning Junie after failed open of ${target.id} failed", it)
-                        // WHY: the token stays valid until it expires, so the user must know where it is.
-                        NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP).createNotification(
-                            "DATAMIMIC could not remove the Junie MCP configuration in $root. " +
-                                "It can still contain a project token until it expires. Remove it manually:\n" +
-                                (it.message ?: it.javaClass.simpleName),
-                            NotificationType.WARNING,
-                        ).notify(project)
-                    }
-            }
-            runCatching { platform.abandonUnopenedWorkspace(target.id)?.await() }
-                .onFailure { LOG.warn("Cleaning workspace after failed open of ${target.id} failed", it) }
-        }
+        // WHY: the lifecycle removes the Junie configuration and the workspace, and it reports a removal that fails.
+        if (prepared && !projectOpened) platform.lifecycle.abandonOpen(target.id)
     }
 }
 

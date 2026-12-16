@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Rapiddweller Asia Co., Ltd.
 // SPDX-License-Identifier: MIT
 
-package com.rapiddweller.datamimic.ide
+package com.rapiddweller.datamimic.core.project
 
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
@@ -27,7 +27,7 @@ class WorkspaceRegistryTest {
     @Test
     fun `a timeout leaves a closing workspace owned until its shared drain finishes`() = runBlocking {
         val registry = WorkspaceRegistry<Any>()
-        val session = registry.getOrCreate("p1", null) { Any() }
+        val session = registry.getOrCreate("p1") { Any() }
         val drain = CompletableDeferred<Unit>()
         val finalized = CompletableDeferred<Unit>()
         val closing = checkNotNull(registry.beginShutdown("p1", { drain }, { finalized }))
@@ -37,37 +37,37 @@ class WorkspaceRegistryTest {
         assertSame(closing, repeated)
         assertSame(closing.finalization, repeated.finalization)
         assertFalse(withTimeoutOrNull(50) { drain.await(); true } ?: false)
-        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1", null) { Any() } }
+        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1") { Any() } }
 
         drain.complete(Unit)
         assertFalse(finalized.isCompleted)
         finalized.complete(Unit)
-        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1", null) { Any() } }
+        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1") { Any() } }
         assertTrue(registry.remove("p1", closing))
-        assertTrue(registry.getOrCreate("p1", null) { Any() } !== session)
+        assertTrue(registry.getOrCreate("p1") { Any() } !== session)
     }
 
     @Test
     fun `closed admission rejects work until a successful sign in reopens it`() {
         val registry = WorkspaceRegistry<Any>()
-        val first = registry.getOrCreate("p1", null) { Any() }
+        val first = registry.getOrCreate("p1") { Any() }
 
         registry.closeAdmission()
-        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1", null) { Any() } }
-        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p2", null) { Any() } }
+        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p1") { Any() } }
+        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p2") { Any() } }
         registry.reopenAdmission()
-        assertSame(first, registry.getOrCreate("p1", null) { Any() })
+        assertSame(first, registry.getOrCreate("p1") { Any() })
 
         registry.closeAdmissionPermanently()
         registry.reopenAdmission()
-        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p2", null) { Any() } }
+        assertThrows(IllegalStateException::class.java) { registry.getOrCreate("p2") { Any() } }
     }
 
     @Test
     fun `a folder claim remains held until the gated finalization removes its entry`() = runBlocking {
         val registry = WorkspaceRegistry<Any>()
         var released = false
-        registry.getOrCreate("p1", null, { AutoCloseable { released = true } }) { Any() }
+        registry.getOrCreate("p1", { AutoCloseable { released = true } }) { Any() }
         val drain = CompletableDeferred<Unit>()
         val finalized = CompletableDeferred<Unit>()
         val entry = checkNotNull(registry.beginShutdown("p1", { drain }, { finalized }))
@@ -87,7 +87,7 @@ class WorkspaceRegistryTest {
         var released = false
 
         assertThrows(IllegalStateException::class.java) {
-            registry.getOrCreate("p1", null, { AutoCloseable { released = true } }) { error("construction failed") }
+            registry.getOrCreate("p1", { AutoCloseable { released = true } }) { error("construction failed") }
         }
 
         assertTrue(released)
@@ -99,7 +99,7 @@ class WorkspaceRegistryTest {
         val registry = WorkspaceRegistry<Any>()
         val origin = PlatformOrigin("https://platform.example.com")
         var initialized = false
-        registry.getOrCreate("p1", origin, folder::claimForSync) {
+        registry.getOrCreate("p1", folder::claimForSync) {
             assertThrows(FolderInUseException::class.java) { ProjectFolder(folder.root).claimForSync() }
             folder.initializeIdentity(FolderIdentity(origin, "p1", "Project"))
             initialized = true

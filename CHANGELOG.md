@@ -9,6 +9,9 @@
 - Do not start a generation when the sync before it fails or does not finish. Before, the run started without a warning, also when the platform had old files. Now the dialog *Generation Not Started* tells the reason. The sync can take 60 seconds; an upload that takes longer than 15 seconds shows in the confirmation.
 - Show each file that is not on the platform with its issue before a generation: a conflict, an upload that is not confirmed, a file deleted here, or a failed sync. Before, the dialog showed conflicts and uploads only. The dialog lists 20 files and counts the others.
 - Prepare a generation again when a file gets a new issue or the session changes while the confirmation is open. The answer of the user then applies to the files that the run uses.
+- Remove the Junie configuration when a window cannot connect its project, for example because another IDE syncs the folder. Before, the configuration kept a valid project token until it expired.
+- Write the Junie configuration once when a window opens a project folder. Before, the window wrote it a second time outside the agent connection.
+- Close the agents and workspaces of all projects before a sign-out ends the session. One project lifecycle now opens, activates and closes each project.
 - Tell in the console of a DATAMIMIC run configuration when the generation did not start, for example after *Cancel* in the confirmation. Before, the console showed "Starting … generation…" after the process ended.
 
 ## [0.7.0]

@@ -39,12 +39,10 @@ import com.rapiddweller.datamimic.core.lsp.LspLink
 import com.rapiddweller.datamimic.core.mcp.McpAccess
 import com.rapiddweller.datamimic.core.mcp.McpCredentialLock
 import com.rapiddweller.datamimic.core.mcp.McpCredentialStore
-import com.rapiddweller.datamimic.core.mcp.McpServer
 import com.rapiddweller.datamimic.core.mcp.ProjectTokensApi
-import com.rapiddweller.datamimic.core.workspace.FolderIdentity
+import com.rapiddweller.datamimic.core.project.ProjectLifecycle
 import com.rapiddweller.datamimic.core.workspace.LocalEditor
 import com.rapiddweller.datamimic.core.workspace.LocksApi
-import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.UploadTaskApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
@@ -53,12 +51,9 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -76,77 +71,6 @@ sealed interface AuthState {
 
 /** A file of a synced project folder and the platform session it belongs to. */
 class SyncedFile(val session: WorkspaceSession, val path: String)
-
-/** Keeps a closing session visible until its own shutdown completion says it is safe to replace. */
-internal class WorkspaceRegistry<T> {
-    internal class Entry<T>(
-        val value: T,
-        val origin: PlatformOrigin?,
-        val claim: AutoCloseable? = null,
-        var shutdown: Deferred<Unit>? = null,
-        var finalization: Deferred<Unit>? = null,
-    )
-
-    private val entries = mutableMapOf<String, Entry<T>>()
-    private var admitting = true
-    private var disposed = false
-
-    @Synchronized
-    fun getOrCreate(projectId: String, origin: PlatformOrigin?, claim: (() -> AutoCloseable)? = null, create: () -> T): T {
-        check(admitting) { "DATAMIMIC is shutting down." }
-        val entry = entries[projectId]
-        check(entry?.shutdown == null) { "Workspace session is closing." }
-        if (entry != null) return entry.value
-        val heldClaim = claim?.invoke()
-        return try {
-            create().also { entries[projectId] = Entry(it, origin, heldClaim) }
-        } catch (e: Throwable) {
-            runCatching { heldClaim?.close() }
-            throw e
-        }
-    }
-
-    @Synchronized
-    fun closeAdmission() {
-        admitting = false
-    }
-
-    @Synchronized
-    fun reopenAdmission() {
-        if (!disposed) admitting = true
-    }
-
-    @Synchronized
-    fun closeAdmissionPermanently() {
-        disposed = true
-        admitting = false
-    }
-
-    @Synchronized
-    fun beginShutdown(projectId: String, begin: (T) -> Deferred<Unit>, finalize: (Entry<T>) -> Deferred<Unit>): Entry<T>? = entries[projectId]?.also { entry ->
-        if (entry.shutdown == null) entry.shutdown = begin(entry.value)
-        if (entry.finalization == null) entry.finalization = finalize(entry)
-    }
-
-    @Synchronized
-    fun entries(): List<Pair<String, Entry<T>>> = entries.toList()
-
-    @Synchronized
-    fun value(projectId: String): T? = entries[projectId]?.value
-
-    @Synchronized
-    fun shutdown(projectId: String): Deferred<Unit>? = entries[projectId]?.finalization
-
-    @Synchronized
-    fun values(): List<T> = entries.values.map(Entry<T>::value)
-
-    @Synchronized
-    fun remove(projectId: String, entry: Entry<T>): Boolean {
-        if (entries[projectId] != entry) return false
-        entry.claim?.close()
-        return entries.remove(projectId, entry)
-    }
-}
 
 /**
  * The platform connection of this IDE process, shared by all project windows: one sign-in, one client binding,
@@ -194,13 +118,26 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         },
     )
 
-    private val workspaces = WorkspaceRegistry<WorkspaceSession>()
-
-    /** How many IDE windows have each platform project active; the last one to leave closes it on the platform. */
-    private val activeWindows = mutableMapOf<String, Int>()
-
-    /** The platform the open workspaces belong to. */
-    private var workspacesOrigin: PlatformOrigin? = null
+    /** Opens, activates and closes the platform projects, and connects their agents. */
+    val lifecycle = ProjectLifecycle(
+        scope,
+        openWorkspace = { projectId, folder ->
+            WorkspaceSession(projectId, folder, workspace, locks, http, sessions, transport.clientBindingId, scope, IdeEditor, LOG::info)
+        },
+        publishMcp = { identity, root, completeSetup, publish ->
+            mcpAccess.publish(identity.origin, identity.projectId, root.toRealPath().toString(), completeSetup, publish)
+        },
+        logout = sessions::logout,
+        cleanupFailed = { failures ->
+            // WHY: this also runs while a window closes or before it opens, so the notification must not depend on a project.
+            NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP).createNotification(
+                "DATAMIMIC could not remove the MCP configuration of these agents. " +
+                    "Their configuration can still contain a project token until it expires. Remove it manually:\n" +
+                    failures.joinToString("\n"),
+                NotificationType.WARNING,
+            ).notify(null)
+        },
+    )
 
     private val stateFlow = MutableStateFlow<AuthState>(AuthState.Unknown)
     val state: StateFlow<AuthState> = stateFlow
@@ -216,13 +153,13 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     init {
         scope.launch(Dispatchers.IO) {
             val session = sessions.current()
-            publishAuth(
-                if (session == null) {
-                    AuthState.SignedOut()
-                } else {
-                    runCatching { AuthState.SignedIn(account.me(), session.origin) }.getOrElse { AuthState.SignedOut(it.signedOutNotice()) }
-                },
-            )
+            val restored = if (session == null) {
+                AuthState.SignedOut()
+            } else {
+                runCatching { AuthState.SignedIn(account.me(), session.origin) }.getOrElse { AuthState.SignedOut(it.signedOutNotice()) }
+            }
+            if (restored is AuthState.SignedIn) lifecycle.signedIn(restored.origin)
+            publishAuth(restored)
         }
     }
 
@@ -238,26 +175,21 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     /** Blocking; call off the UI thread. */
     fun signIn(input: LoginInput) {
         val origin = input.origin
-        val previousOrigin = synchronized(this) { workspacesOrigin }
         var admissionClosed = false
-        val beforeReplace = if (previousOrigin != null && previousOrigin != origin) {
+        // WHY: the projects of the previous platform close while its session still works.
+        val beforeReplace = if (lifecycle.belongsToOtherPlatform(origin)) {
             {
-                val shutdowns = synchronized(this) {
-                    admissionClosed = true
-                    workspaces.closeAdmission()
-                    closeWorkspacesLocked(release = true)
-                }
-                runBlocking { shutdowns.forEach { it.await() } }
+                admissionClosed = true
+                runBlocking { lifecycle.closeAll() }
             }
         } else {
             null
         }
-        var signedIn = false
         try {
             sessions.login(origin, input.email, input.password, beforeReplace)
-            signedIn = true
-        } finally {
-            if (admissionClosed || signedIn) synchronized(this) { workspaces.reopenAdmission() }
+        } catch (e: Throwable) {
+            if (admissionClosed) lifecycle.reopenAdmission()
+            throw e
         }
         lastPlatformUrl = origin.value
         PropertiesComponent.getInstance().apply {
@@ -266,19 +198,16 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         }
         PasswordSafe.instance.set(loginCredentials(origin.value), if (input.rememberPassword) Credentials(input.email, input.password) else null)
         // WHY: after an expired session, open workspaces keep their unconfirmed edits and only need live updates again.
-        openWorkspaces().forEach(WorkspaceSession::start)
+        lifecycle.signedIn(origin)
         publishAuth(AuthState.SignedIn(account.me(), origin))
     }
 
-    /** Blocking; call off the UI thread. @return false when the platform could not revoke the session. */
+    /**
+     * Signs out on purpose: the lifecycle closes the agents and the workspaces first. Blocking; call off the UI thread.
+     * @return false when the platform could not revoke the session.
+     */
     fun signOut(): Boolean {
-        runBlocking { disconnectAllWindowsForSignOut() }
-        val shutdowns = synchronized(this) {
-            workspaces.closeAdmission()
-            closeWorkspacesLocked(release = true)
-        }
-        runBlocking { shutdowns.forEach { it.await() } }
-        val revoked = sessions.logout()
+        val revoked = runBlocking { lifecycle.signOut() }
         publishAuth(
             AuthState.SignedOut(
                 if (revoked) null else "Signed out locally. The platform was unreachable, so the session expires there on its own.",
@@ -288,11 +217,11 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     }
 
     /**
-     * The platform rejected the session. Workspaces stay open, so their unconfirmed edits upload with Retry after
-     * signing in again; their leases cannot be renewed without a session and are dropped.
+     * The platform rejected the session. Workspaces stay open, so their unconfirmed edits upload after signing in
+     * again. The lifecycle disconnects the agents.
      */
     private fun onSessionExpired() {
-        openWorkspaces().forEach { it.dropLeases() }
+        lifecycle.sessionExpired()
         publishAuth(AuthState.SignedOut(SessionExpiredException().message))
     }
 
@@ -302,93 +231,27 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     }
 
     override fun dispose() {
-        val shutdowns = synchronized(this) {
-            workspaces.closeAdmissionPermanently()
-            closeWorkspacesLocked(release = false)
-        }
+        val shutdowns = lifecycle.dispose()
         teardownScope.launch {
-            shutdowns.forEach { it.await() }
+            shutdowns.forEach { runCatching { it.await() } }
             http.shutdownNow()
             teardownScope.cancel()
         }
     }
 
-    /** The session that syncs [projectId] with [folder], started on first use. */
-    fun workspace(projectId: String, folder: ProjectFolder, initialIdentity: FolderIdentity? = null): WorkspaceSession = synchronized(this) {
-        workspaceLocked(projectId, folder, initialIdentity)
-    }
-
-    private fun workspaceLocked(projectId: String, folder: ProjectFolder, initialIdentity: FolderIdentity? = null): WorkspaceSession {
-        return workspaces.getOrCreate(projectId, sessions.current()?.origin, folder::claimForSync) {
-            workspacesOrigin = sessions.current()?.origin
-            initialIdentity?.let(folder::initializeIdentity)
-            WorkspaceSession(projectId, folder, workspace, locks, http, sessions, transport.clientBindingId, scope, IdeEditor, LOG::info).also { it.start() }
-        }
-    }
-
-    /** An IDE window opened the folder of [projectId]. */
-    fun activate(projectId: String, folder: ProjectFolder): WorkspaceSession = synchronized(this) {
-        workspaceLocked(projectId, folder).also { activeWindows.merge(projectId, 1, Int::plus) }
-    }
-
-    /**
-     * An IDE window left [projectId]. When no window uses it anymore, its edit locks go back to the platform and the
-     * agents' project token is revoked. Blocking; call off the UI thread.
-     */
-    fun deactivate(projectId: String, beforeLastDeactivate: () -> Unit = {}) {
-        synchronized(this) {
-            val remaining = (activeWindows[projectId] ?: 0) - 1
-            if (remaining > 0) activeWindows[projectId] = remaining else activeWindows.remove(projectId)
-            if (remaining > 0) null else {
-                beforeLastDeactivate()
-                workspaces.beginShutdown(projectId, { it.beginShutdown(release = true) }, ::finishShutdown)
-            }
-        }
-    }
-
-    /** Publishes the replacement before retiring the previous credential of this folder. */
-    fun publishMcp(origin: PlatformOrigin, projectId: String, directory: Path, completeSetup: Boolean = true, publish: (McpServer) -> Unit): McpServer =
-        mcpAccess.publish(origin, projectId, directory.toRealPath().toString(), completeSetup, publish)
-
     /** A bridge from the IDE's LSP client to the hosted language server of [projectId]; close it when done. */
     fun lspBridge(projectId: String, onRejected: () -> Unit, onLink: (LspLink) -> Unit, log: (String) -> Unit): LspBridge =
         LspBridge(http, sessions, transport.clientBindingId, projectId, onRejected, onLink, log)
 
-    @Synchronized
-    fun existingWorkspace(projectId: String): WorkspaceSession? = workspaces.value(projectId)
+    fun existingWorkspace(projectId: String): WorkspaceSession? = lifecycle.workspace(projectId)
 
-    @Synchronized
-    fun openWorkspaces(): List<WorkspaceSession> = workspaces.values()
-
-    fun workspaceShutdown(projectId: String): Deferred<Unit>? = workspaces.shutdown(projectId)
-
-    /** Drops resources prepared before an IDE window opened, unless a window activated them meanwhile. */
-    @Synchronized
-    fun abandonUnopenedWorkspace(projectId: String): Deferred<Unit>? {
-        if (projectId in activeWindows) return null
-        return workspaces.beginShutdown(projectId, { it.beginShutdown(release = true) }, ::finishShutdown)?.finalization
-    }
+    fun openWorkspaces(): List<WorkspaceSession> = lifecycle.workspaces()
 
     fun syncedFile(file: VirtualFile): SyncedFile? = file.toNioPathOrNull()?.let(::syncedFile)
 
     /** The synced project folder [file] belongs to, while its project is open. */
     fun syncedFile(file: Path): SyncedFile? =
         openWorkspaces().firstNotNullOfOrNull { session -> session.folder.pathOf(file)?.let { SyncedFile(session, it) } }
-
-    private fun closeWorkspacesLocked(release: Boolean): List<Deferred<Unit>> {
-        workspacesOrigin = null
-        return workspaces.entries().mapNotNull { (projectId, _) ->
-            workspaces.beginShutdown(projectId, { it.beginShutdown(release) }, ::finishShutdown)?.finalization
-        }
-    }
-
-    private fun finishShutdown(entry: WorkspaceRegistry.Entry<WorkspaceSession>): Deferred<Unit> =
-        teardownScope.async {
-            checkNotNull(entry.shutdown).await()
-            synchronized(this@DatamimicPlatform) {
-                workspaces.remove(entry.value.projectId, entry)
-            }
-        }
 
     private fun loginCredentials(platformUrl: String) = CredentialAttributes(generateServiceName("DATAMIMIC", "login $platformUrl"))
 
