@@ -12,6 +12,7 @@ import com.rapiddweller.datamimic.core.generation.GenerationReadiness
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.generation.GenerationStart
 import com.rapiddweller.datamimic.core.generation.TaskType
+import com.rapiddweller.datamimic.core.generation.generationErrorText
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
@@ -85,7 +86,7 @@ internal fun startGeneration(
             rejected()
             throw e
         } catch (e: Exception) {
-            Messages.showErrorDialog(project, e.message ?: e.javaClass.simpleName, "Generation Failed")
+            Messages.showErrorDialog(project, generationErrorText(e), "Generation Failed")
             rejected()
         }
     }

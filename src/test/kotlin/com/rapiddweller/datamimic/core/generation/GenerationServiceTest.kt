@@ -30,6 +30,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.IOException
+import java.net.ConnectException
+import java.net.UnknownHostException
+import java.nio.file.AccessDeniedException
 import java.net.http.HttpClient
 import kotlin.time.Duration
 
@@ -145,6 +148,17 @@ class GenerationServiceTest {
         assertTrue((preparation.readiness as GenerationReadiness.Blocked).reason.contains("Connection refused"))
         assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         assertTrue(platform.generationRequests.isEmpty())
+    }
+
+    @Test
+    fun `a network error tells the user that the platform cannot be reached`() {
+        val offline = prepare(FakeFiles({ throw ConnectException() })).readiness as GenerationReadiness.Blocked
+
+        assertTrue(offline.reason, offline.reason.endsWith("The platform cannot be reached. Check the network connection, then try again."))
+        assertEquals(generationErrorText(UnknownHostException("platform")), generationErrorText(ConnectException()))
+        // WHY: a local file error is also an IOException, but the network is not the cause.
+        assertEquals("model/a.xml", generationErrorText(AccessDeniedException("model/a.xml")))
+        assertEquals("ConnectionClosed", generationErrorText(IllegalStateException("ConnectionClosed")))
     }
 
     @Test

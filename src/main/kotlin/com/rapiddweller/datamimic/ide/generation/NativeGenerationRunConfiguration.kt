@@ -153,7 +153,11 @@ private class GenerationState(
                 if (attached) RunResults.select(project, identity, run.taskId, scope)
                 attached
             },
-            rejected = handler::rejected,
+            rejected = {
+                handler.rejected()
+                // WHY: without this, the console shows "Starting…" after a cancelled or blocked start.
+                console.notStarted()
+            },
         )
         return DefaultExecutionResult(console, handler)
     }

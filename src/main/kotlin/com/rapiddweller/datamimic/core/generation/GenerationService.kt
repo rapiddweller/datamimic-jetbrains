@@ -11,6 +11,10 @@ import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.net.http.HttpTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -118,7 +122,7 @@ class GenerationService(
             throw e
         } catch (e: Exception) {
             return GenerationReadiness.Blocked(
-                "The plugin cannot sync the files with the platform, so the run can use old files. ${e.message ?: e.javaClass.simpleName}",
+                "The plugin cannot sync the files with the platform, so the run can use old files. ${generationErrorText(e)}",
             )
         }
         return when (result) {
@@ -177,6 +181,16 @@ class GenerationService(
         /** The longest wait for a sync pass and its uploads. Longer than the upload wait, so a slow upload shows as an issue. */
         val SYNC_TIMEOUT: Duration = 60.seconds
     }
+}
+
+/**
+ * The text that tells the user about [error]. A network error has no useful message of its own, for example a
+ * `ConnectException` when the computer is offline.
+ */
+internal fun generationErrorText(error: Throwable): String = when (error) {
+    is SocketException, is UnknownHostException, is SocketTimeoutException, is HttpTimeoutException ->
+        "The platform cannot be reached. Check the network connection, then try again."
+    else -> error.message ?: error.javaClass.simpleName
 }
 
 /**
