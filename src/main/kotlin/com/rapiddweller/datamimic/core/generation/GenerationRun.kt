@@ -26,7 +26,7 @@ sealed interface RunObservation {
     data class ObservationFailed(val error: Throwable, val last: RunObservation?) : RunObservation
 }
 
-/** The stop request of a [GenerationRun], separate from what it observes. */
+/** The stop request of one Platform task, separate from what a [GenerationRun] observes. */
 enum class StopState {
     NOT_REQUESTED,
 
@@ -38,23 +38,58 @@ enum class StopState {
 }
 
 /**
- * Observation of one Platform task. Closing this object never cancels that task. Several views can share one run:
- * each extra view calls [share], and the run closes when the last of them calls [close].
+ * The Platform would not cancel the task in its current status: its cancel route deletes a task that is not queued or
+ * running. [status] is null when the Platform does not list the task, so its status is not known.
  */
+class TaskNotStoppableException(val status: TaskStatus?) : IllegalStateException(
+    if (status == null) {
+        "The platform does not list the task yet, so it cannot be stopped. Try again in a moment."
+    } else {
+        "The task is $status. Only a queued or running task can be stopped."
+    },
+)
+
+/**
+ * The stop state of each task, shared by all [GenerationRun] objects of one [GenerationApi]. Two views of one task can
+ * hold different runs; this keeps them to one stop call.
+ */
+class TaskStops {
+    private val states = mutableMapOf<String, StopState>()
+
+    @Synchronized
+    fun state(taskId: String): StopState = states[taskId] ?: StopState.NOT_REQUESTED
+
+    /** @return false when a stop of [taskId] is already requested or confirmed. */
+    @Synchronized
+    internal fun request(taskId: String): Boolean = states.putIfAbsent(taskId, StopState.REQUESTED) == null
+
+    @Synchronized
+    internal fun withdraw(taskId: String) {
+        states.remove(taskId, StopState.REQUESTED)
+    }
+
+    @Synchronized
+    internal fun confirm(taskId: String) {
+        states.replace(taskId, StopState.REQUESTED, StopState.CONFIRMED)
+    }
+}
+
+/** Observation of one Platform task. Closing this object never cancels that task. */
 class GenerationRun(
     private val api: GenerationApi,
     val projectId: String,
     val taskId: String,
     private val startedAt: Long = System.currentTimeMillis(),
     private val now: () -> Long = System::currentTimeMillis,
+    private val pause: (Long) -> Unit = Thread::sleep,
 ) {
     private val refreshLock = Mutex()
-    private var holders = 1
 
     @Volatile
     private var closed = false
 
     /** Null until the first status read, unless [awaitVisibility] was called. */
+    @Volatile
     private var observation: RunObservation? = null
     private var log: String = ""
     private var logCompleted = false
@@ -62,9 +97,7 @@ class GenerationRun(
     private var previewsLoaded = false
     private var finishedAt: Long? = null
 
-    @Volatile
-    var stopState: StopState = StopState.NOT_REQUESTED
-        private set
+    val stopState: StopState get() = api.stops.state(taskId)
 
     internal fun awaitVisibility() {
         observation = RunObservation.AwaitingVisibility
@@ -92,7 +125,7 @@ class GenerationRun(
         val status = current.status()
         if (status?.terminal == true) {
             if (finishedAt == null) finishedAt = now()
-            confirmStop()
+            api.stops.confirm(taskId)
         }
         val readable = current.settled().let { it is RunObservation.Observed || it == RunObservation.Unknown }
         if (readable && !logCompleted) {
@@ -125,28 +158,49 @@ class GenerationRun(
     }
 
     /**
-     * Asks the Platform to stop the task, unless a stop is already requested or confirmed. Blocks during the call. The
-     * next [refresh] observes the terminal state.
+     * Asks the Platform to stop the task, unless a stop of this task is already requested or confirmed. Reads the status
+     * again first and sends the stop call only for a queued or running task. A task that was just dispatched and is not
+     * listed yet has no known status: this waits up to [VISIBILITY_WAIT_MS] for it. Blocks during the calls and the
+     * wait. The next [refresh] observes the terminal state.
      *
-     * @return false without a call when a stop is already requested or confirmed.
-     * @throws Exception when the stop call fails. The state then returns to [StopState.NOT_REQUESTED], so the user can try again.
+     * @return false without a call when a stop of this task is already requested or confirmed.
+     * @throws TaskNotStoppableException when the task is in another status, or is still not listed; nothing is sent.
+     * @throws Exception when a call fails. The state then returns to [StopState.NOT_REQUESTED], so the user can try again.
      */
     fun stop(): Boolean {
-        synchronized(this) {
-            if (stopState != StopState.NOT_REQUESTED) return false
-            stopState = StopState.REQUESTED
-        }
+        if (!api.stops.request(taskId)) return false
         try {
+            val found = observeForStop()
+            if (!(found is TaskObservation.Known && found.status.stoppable)) {
+                val status = when (found) {
+                    is TaskObservation.Known -> found.status
+                    TaskObservation.Unknown -> TaskStatus.UNKNOWN
+                    TaskObservation.Unavailable -> null
+                }
+                throw TaskNotStoppableException(status)
+            }
             api.stop(taskId)
         } catch (e: Throwable) {
-            synchronized(this) { if (stopState == StopState.REQUESTED) stopState = StopState.NOT_REQUESTED }
+            api.stops.withdraw(taskId)
             throw e
         }
         return true
     }
 
-    private fun confirmStop() = synchronized(this) {
-        if (stopState == StopState.REQUESTED) stopState = StopState.CONFIRMED
+    /**
+     * WHY: the Platform writes the task row some time after the dispatch answered. A cancel without a known status can
+     * reach a task that already ended, and the Platform then deletes it.
+     */
+    private fun observeForStop(): TaskObservation {
+        var found = api.observe(projectId, taskId)
+        if (observation.settled() != RunObservation.AwaitingVisibility) return found
+        var waited = 0L
+        while (found == TaskObservation.Unavailable && waited < VISIBILITY_WAIT_MS) {
+            pause(VISIBILITY_POLL_MS)
+            waited += VISIBILITY_POLL_MS
+            found = api.observe(projectId, taskId)
+        }
+        return found
     }
 
     fun artifacts(): List<TaskArtifact> = api.artifacts(projectId, taskId)
@@ -157,21 +211,14 @@ class GenerationRun(
     internal fun downloadArtifacts(output: OutputStream, keepGoing: () -> Boolean): PlatformSessionFence =
         api.downloadArtifacts(projectId, taskId, output, keepGoing)
 
-    /**
-     * Adds a holder: one more view observes this run and calls [close] when it is done.
-     *
-     * @return false when the run is closed already; the caller then must use a new run.
-     */
-    fun share(): Boolean = synchronized(this) {
-        if (closed) false else {
-            holders++
-            true
-        }
+    /** Stops the observation; the Platform task keeps running. */
+    fun close() {
+        closed = true
     }
 
-    /** Removes one holder. The last one stops the observation; the Platform task keeps running. */
-    fun close() = synchronized(this) {
-        if (holders > 0 && --holders == 0) closed = true
+    companion object {
+        const val VISIBILITY_WAIT_MS = 10_000L
+        const val VISIBILITY_POLL_MS = 500L
     }
 }
 
@@ -191,6 +238,11 @@ data class GenerationSnapshot(
     val unavailable: Boolean get() = observation.settled() == RunObservation.Unavailable
     val statusError: Throwable? get() = (observation as? RunObservation.ObservationFailed)?.error
     val active get() = !unavailable && status?.terminal != true
+
+    /** The Platform cancels the task in its last known status: queued or running, or dispatched and not listed yet. */
+    val stoppable: Boolean get() = observation.settled().let {
+        it == RunObservation.AwaitingVisibility || it is RunObservation.Observed && it.status.stoppable
+    }
     val needsRefresh get() = !unavailable && (active || !logCompleted)
 }
 

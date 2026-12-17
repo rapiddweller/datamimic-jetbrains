@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.net.http.HttpClient
 import java.util.concurrent.CountDownLatch
@@ -290,16 +291,92 @@ class GenerationRunTest {
     }
 
     @Test
-    fun `a shared run stays open until its last holder closes it`() = runBlocking {
+    fun `two runs of one task share one stop request`() = runBlocking {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        val console = GenerationRun(api, "p1", "generation-1")
+        val reselected = GenerationRun(api.boundTo(platform.origin), "p1", "generation-1")
+
+        assertTrue(console.stop())
+
+        assertEquals(StopState.REQUESTED, reselected.stopState)
+        assertFalse("the second view sends no call", reselected.stop())
+        assertEquals(1, platform.cancelRequests)
+        reselected.refresh()
+        assertEquals(StopState.CONFIRMED, console.stopState)
+    }
+
+    @Test
+    fun `a task that is not queued or running is never sent a stop call`() = runBlocking {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        for (status in listOf("FINALIZING", "RETRY", "SUCCESS", "CANCELLED", "SOMETHING_NEW")) {
+            platform.generationStatus = status
+            val run = GenerationRun(GenerationApi(PlatformHttp(http, sessions, "binding")), "p1", "generation-1")
+
+            assertThrows(status, TaskNotStoppableException::class.java) { run.stop() }
+            assertEquals(status, StopState.NOT_REQUESTED, run.stopState)
+            assertFalse(status, run.refresh().stoppable)
+        }
+        assertEquals(0, platform.cancelRequests)
+    }
+
+    @Test
+    fun `the status is read again just before the stop call`() = runBlocking {
         sessions.login(platform.origin, "ada@example.com", "secret")
         val run = GenerationRun(api, "p1", "generation-1")
-        assertTrue(run.share())
+        assertTrue(run.refresh().stoppable)
 
-        run.close()
-        assertEquals(TaskStatus.RUNNING, run.refresh().status)
-        run.close()
+        platform.generationStatus = "FINALIZING"
 
-        assertThrows(IllegalStateException::class.java) { runBlocking { run.refresh() } }
-        assertFalse("a closed run takes no new holder", run.share())
+        assertThrows(TaskNotStoppableException::class.java) { run.stop() }
+        assertEquals(0, platform.cancelRequests)
+    }
+
+    @Test
+    fun `a stop of a dispatched task waits until it is listed as queued`() = runBlocking {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        platform.generationSearchResponse = """{"data":[]}"""
+        var pauses = 0
+        val run = GenerationRun(api, "p1", "generation-1", pause = {
+            if (++pauses == 2) platform.generationSearchResponse = """{"data":[{"task_id":"generation-1","status":"QUEUED"}]}"""
+        })
+        run.awaitVisibility()
+        assertTrue("Stop is offered while the task is not listed yet", run.refresh().stoppable)
+
+        assertTrue(run.stop())
+
+        assertEquals(2, pauses)
+        assertEquals(1, platform.cancelRequests)
+    }
+
+    @Test
+    fun `a dispatched task that is listed as finished is not stopped`() = runBlocking {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        platform.generationSearchResponse = """{"data":[]}"""
+        val run = GenerationRun(api, "p1", "generation-1", pause = {
+            platform.generationSearchResponse = """{"data":[{"task_id":"generation-1","status":"SUCCESS"}]}"""
+        })
+        run.awaitVisibility()
+
+        val refused = assertThrows(TaskNotStoppableException::class.java) { run.stop() }
+
+        assertEquals(TaskStatus.SUCCESS, refused.status)
+        assertEquals(0, platform.cancelRequests)
+        assertEquals(StopState.NOT_REQUESTED, run.stopState)
+    }
+
+    @Test
+    fun `a task that is never listed is not stopped`() = runBlocking {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        platform.generationSearchResponse = """{"data":[]}"""
+        var waited = 0L
+        val dispatched = GenerationRun(api, "p1", "generation-1", pause = { waited += it }).apply { awaitVisibility() }
+        val old = GenerationRun(GenerationApi(PlatformHttp(http, sessions, "binding")), "p1", "generation-1", pause = { fail("an old task is not waited for") })
+
+        val refused = assertThrows(TaskNotStoppableException::class.java) { dispatched.stop() }
+        assertThrows(TaskNotStoppableException::class.java) { old.stop() }
+
+        assertNull(refused.status)
+        assertEquals(GenerationRun.VISIBILITY_WAIT_MS, waited)
+        assertEquals(0, platform.cancelRequests)
     }
 }

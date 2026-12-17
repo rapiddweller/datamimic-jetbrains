@@ -217,7 +217,7 @@ internal class GenerationTasksView(private val project: Project, parentScope: Co
 
     private fun select(target: GenerationBinding, taskId: String, suppliedRun: GenerationRun?) {
         if (binding != target || selectedTaskId == taskId && detail != null) {
-            // WHY: the caller handed this view a holder of the run; a view that does not show it gives the holder back.
+            // WHY: nothing else observes a run handed to this view, so a view that does not show it closes it.
             suppliedRun?.close()
             return
         }

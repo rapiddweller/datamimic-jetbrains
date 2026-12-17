@@ -93,17 +93,12 @@ internal object RunResults {
         }
     }
 
-    /**
-     * Updates task history without taking focus from the native Run console. The history shows the same [run] as the
-     * console, so both views see one stop state.
-     */
-    fun select(project: Project, identity: FolderIdentity, run: GenerationRun, parentScope: CoroutineScope) {
+    /** Updates task history without taking focus from the native Run console. */
+    fun select(project: Project, identity: FolderIdentity, taskId: String, parentScope: CoroutineScope) {
         ToolWindowManager.getInstance(project).invokeLater {
             if (project.isDisposed) return@invokeLater
             val toolWindow = ToolWindowManager.getInstance(project).getToolWindow(GENERATION_TOOL_WINDOW_ID) ?: return@invokeLater
-            val view = tasksView(project, toolWindow, parentScope)
-            // WHY: the console can be closed already; its run is then closed and the history observes the task alone.
-            if (run.share()) view.show(identity, run) else view.show(identity, run.taskId)
+            tasksView(project, toolWindow, parentScope).show(identity, taskId)
         }
     }
 
@@ -237,9 +232,9 @@ internal class RunResultView(
         }
     }
 
-    /** Stop is possible while the task is active and no stop is requested; no snapshot yet counts as active. */
+    /** Stop is possible only while the Platform cancels the task and no stop of it is requested. */
     private fun updateStop() {
-        stop.isEnabled = (lastSnapshot?.active ?: true) && run.stopState == StopState.NOT_REQUESTED
+        stop.isEnabled = lastSnapshot?.stoppable == true && run.stopState == StopState.NOT_REQUESTED
     }
 
     private fun observe() {

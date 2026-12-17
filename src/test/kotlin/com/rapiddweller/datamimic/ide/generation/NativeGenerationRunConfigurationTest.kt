@@ -22,6 +22,7 @@ import com.rapiddweller.datamimic.ide.platformTargetError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.jdom.Element
 import java.net.http.HttpClient
 import javax.swing.JLabel
@@ -245,10 +246,7 @@ class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
         console.notStarted()
 
         assertEquals("Starting Payments generation…", console.components.filterIsInstance<JLabel>().single().text)
-        assertTrue("the console did not close the run it refused", run.share())
-        run.close()
-        run.close()
-        assertFalse("the caller's close is the last one", run.share())
+        assertEquals("the console did not close the run it refused", TaskStatus.RUNNING, runBlocking { run.refresh() }.status)
         scope.cancel()
     }
 

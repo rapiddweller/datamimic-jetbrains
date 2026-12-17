@@ -151,7 +151,7 @@ private class GenerationState(
             shouldStart = handler::accepting,
             acceptRun = { run ->
                 val attached = handler.started(run) && console.attach(run)
-                if (attached) RunResults.select(project, identity, run, scope)
+                if (attached) RunResults.select(project, identity, run.taskId, scope)
                 attached
             },
             rejected = {
