@@ -23,17 +23,13 @@ import com.intellij.platform.lsp.api.LspServerDescriptor
 import com.intellij.platform.lsp.api.LspServerManager
 import com.intellij.platform.lsp.api.LspServerSupportProvider
 import com.intellij.platform.lsp.api.ProjectWideLspServerDescriptor
-import com.rapiddweller.datamimic.core.PlatformErrorCode
-import com.rapiddweller.datamimic.core.PlatformException
-import com.rapiddweller.datamimic.core.isTransient
 import com.rapiddweller.datamimic.core.lsp.DocumentUris
-import com.rapiddweller.datamimic.core.lsp.LspBridge
-import com.rapiddweller.datamimic.core.lsp.LspInit
-import com.rapiddweller.datamimic.core.lsp.LspLink
-import com.rapiddweller.datamimic.core.lsp.Reconnector
+import com.rapiddweller.datamimic.core.lsp.LanguageEndpoint
+import com.rapiddweller.datamimic.core.lsp.LanguageService
+import com.rapiddweller.datamimic.core.lsp.LanguageState
+import com.rapiddweller.datamimic.core.lsp.endpoint
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
-import com.rapiddweller.datamimic.ide.AuthState
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
 import com.rapiddweller.datamimic.ide.NOTIFICATION_GROUP
 import com.rapiddweller.datamimic.ide.activeProject
@@ -41,7 +37,6 @@ import com.rapiddweller.datamimic.ide.toNioPathOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -50,55 +45,31 @@ import org.eclipse.lsp4j.InitializeParams
 import org.eclipse.lsp4j.WorkspaceFolder
 import java.nio.file.Path
 
-/** Where the window's language server stands, for the status bar. */
-enum class LspStatus {
-    SIGNED_OUT,
-    STARTING,
-
-    /** Turned off for the project on the platform. */
-    TURNED_OFF,
-
-    /** Ready; the IDE connects once an XML file of the folder is open. */
-    READY,
-    CONNECTED,
-
-    /** The connection was lost; a new one is tried after a short wait. */
-    RECONNECTING,
-    FAILED,
-}
-
-data class LspState(val status: LspStatus, val detail: String? = null)
-
 /**
  * The platform's hosted language server for the project folder of one window: completion and checks for its XML
- * files. Part of the optional plugin module that only loads where the IDE has the LSP API.
+ * files. Part of the optional plugin module that only loads where the IDE has the LSP API. The project lifecycle
+ * starts and stops the connection through [LanguageService]. This class maps the state to the LSP client of the IDE.
  */
 @Service(Service.Level.PROJECT)
 class HostedLanguageServer(private val project: Project, private val scope: CoroutineScope) : Disposable {
     private val platform = DatamimicPlatform.getInstance()
-    private val stateFlow = MutableStateFlow(LspState(LspStatus.SIGNED_OUT))
-    val state: StateFlow<LspState> = stateFlow
+    private val folder: ProjectFolder?
+    private val service: LanguageService?
+    val state: StateFlow<LanguageState>
 
     @Volatile
     private var descriptor: HostedLspDescriptor? = null
 
-    private val reconnector = Reconnector(scope) { connect() }
-
     init {
         LOG.info("Language server support started for ${project.basePath}")
-        scope.launch {
-            platform.state.collect { auth ->
-                LOG.info("Sign-in state: ${auth.javaClass.simpleName}")
-                when (auth) {
-                    is AuthState.SignedIn -> connect()
-                    is AuthState.SignedOut -> {
-                        reconnector.stop()
-                        disconnect()
-                        stateFlow.value = LspState(LspStatus.SIGNED_OUT)
-                    }
-                    AuthState.Unknown -> Unit
-                }
-            }
+        val active = project.activeProject()
+        val identity = active.identity
+        folder = active.folder
+        service = if (identity != null && folder != null) LanguageService(identity, platform.language, scope, log = LOG::info) else null
+        state = service?.state ?: MutableStateFlow(LanguageState.Disconnected("This folder is not a DATAMIMIC project."))
+        if (service != null && identity != null && folder != null) {
+            scope.launch { service.state.collect { show(it, folder, identity) } }
+            service.follow(platform.lifecycle.state(identity.projectId))
         }
     }
 
@@ -117,136 +88,55 @@ class HostedLanguageServer(private val project: Project, private val scope: Coro
 
     /** Asks the platform again, e.g. after the server was turned on elsewhere. */
     fun checkAgain() {
-        reconnector.stop()
-        scope.launch { connect() }
+        val service = service ?: return
+        scope.launch { service.reconnect() }
     }
 
     /** Turns the server on for everyone in the project, as the platform UI and VS Code do, and connects once it is on. */
     fun turnOn() {
-        val target = target() ?: return
-        reconnector.stop()
+        val service = service ?: return
         scope.launch {
-            if (!setEnabled(target.identity, true)) return@launch
-            stateFlow.value = LspState(LspStatus.STARTING, "Waiting for the platform to report it on.")
-            withBackgroundProgress(project, "Starting the DATAMIMIC language server") {
-                // WHY: each platform process caches "turned off" for up to 30 seconds.
-                repeat(ENABLE_CHECKS) { attempt ->
-                    if (attempt > 0) delay(ENABLE_CHECK_INTERVAL_MS)
-                    if (start(target) != LspStatus.TURNED_OFF) return@withBackgroundProgress
-                }
-                stateFlow.value = LspState(LspStatus.TURNED_OFF, "Turned on, but the platform still reports it off. Check again in a minute.")
-            }
+            withBackgroundProgress(project, "Starting the DATAMIMIC language server") { change(service, enabled = true) }
         }
     }
 
     /** Turns the server off for everyone in the project. */
     fun turnOff() {
-        val target = target() ?: return
-        reconnector.stop()
-        scope.launch {
-            if (!setEnabled(target.identity, false)) return@launch
-            disconnect()
-            stateFlow.value = LspState(LspStatus.TURNED_OFF, "Turned off for ${target.identity.projectName}.")
-        }
+        val service = service ?: return
+        scope.launch { change(service, enabled = false) }
     }
 
-    private class Target(val identity: FolderIdentity, val folder: ProjectFolder)
-
-    private fun target(): Target? {
-        val active = project.activeProject()
-        val identity = active.identity ?: return null
-        val folder = active.folder ?: return null
-        return Target(identity, folder)
-    }
-
-    private suspend fun connect() {
-        val target = target() ?: return LOG.info("Not a DATAMIMIC project folder; no language server.")
-        val signedIn = platform.state.value as? AuthState.SignedIn ?: return
-        disconnect()
-        if (target.identity.origin != signedIn.origin) {
-            LOG.info("Folder belongs to ${target.identity.origin.value}, signed in to ${signedIn.origin.value}; no language server.")
-            stateFlow.value = LspState(LspStatus.FAILED, "This folder belongs to ${target.identity.origin.value}.")
-            return
-        }
-        if (start(target) == LspStatus.TURNED_OFF) notifyTurnedOff(target.identity)
-    }
-
-    /** Reads the startup data and prepares the server; @return the status it ended in. */
-    private suspend fun start(target: Target): LspStatus {
-        val projectId = target.identity.projectId
-        stateFlow.value = LspState(LspStatus.STARTING)
-        val init = try {
-            withContext(Dispatchers.IO) { platform.lsp.init(projectId) }
+    private suspend fun change(service: LanguageService, enabled: Boolean) {
+        try {
+            service.setEnabled(enabled)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            LOG.info("Language server start failed for $projectId: $e")
-            val reason = e.message ?: e.javaClass.simpleName
-            if (e is PlatformException && e.code == PlatformErrorCode.LSP_DISABLED) {
-                reconnector.reset()
-                stateFlow.value = LspState(LspStatus.TURNED_OFF, "Turned off for ${target.identity.projectName} on the platform.")
-            } else if (reconnector.retrying && e.isTransient()) {
-                stateFlow.value = LspState(LspStatus.RECONNECTING, "$reason Trying again.")
-                reconnector.retry()
-            } else {
-                // WHY: an answer such as 403 or 404 does not change by asking again every minute.
-                reconnector.reset()
-                stateFlow.value = LspState(LspStatus.FAILED, reason)
-            }
-            return stateFlow.value.status
-        }
-        // WHY: closing the previous bridge reports its link as closed, late; only the current bridge may speak.
-        lateinit var bridge: LspBridge
-        bridge = platform.lspBridge(
-            projectId,
-            onRejected = { if (descriptor?.bridge === bridge) scope.launch { rejected() } },
-            onLink = { link -> linkChanged(bridge, link) },
-            log = LOG::info,
-        )
-        descriptor = HostedLspDescriptor(project, projectId, target.folder, init, bridge)
-        stateFlow.value = LspState(LspStatus.READY)
-        LOG.info("Language server of $projectId ready on port ${bridge.port}; checking open files.")
-        withContext(Dispatchers.EDT) { LspServerManager.getInstance(project).startServersIfNeeded(PlatformLspSupport::class.java) }
-        return LspStatus.READY
-    }
-
-    private fun linkChanged(bridge: LspBridge, link: LspLink) {
-        if (descriptor?.bridge !== bridge) return
-        when (link) {
-            LspLink.OPEN -> {
-                reconnector.reset()
-                stateFlow.value = LspState(LspStatus.CONNECTED)
-            }
-            LspLink.CLOSED -> {
-                stateFlow.value = LspState(LspStatus.RECONNECTING, "The connection was lost. Trying again.")
-                reconnector.retry()
-            }
+            // WHY: the setting did not change, so the state stays; only this message tells the user.
+            LOG.info("Language server setting change failed: $e")
+            NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
+                .createNotification(
+                    "Could not turn the language server ${if (enabled) "on" else "off"} on the platform: ${e.message ?: e.javaClass.simpleName}",
+                    NotificationType.ERROR,
+                )
+                .notify(project)
         }
     }
 
-    /** The platform refused the connection; restarting on our own would only be refused again. */
-    private suspend fun rejected() {
-        reconnector.stop()
-        disconnect()
-        stateFlow.value = LspState(LspStatus.FAILED, "The platform refused the connection: turned off for this project, or access denied.")
-    }
-
-    private suspend fun setEnabled(identity: FolderIdentity, enabled: Boolean): Boolean = try {
-        withContext(Dispatchers.IO) { platform.lsp.setEnabled(identity.projectId, enabled) }
-        LOG.info("Language server of ${identity.projectId} turned ${if (enabled) "on" else "off"}.")
-        true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        stateFlow.value = LspState(LspStatus.FAILED, "Could not change the setting on the platform: ${e.message ?: e.javaClass.simpleName}")
-        false
-    }
-
-    private suspend fun disconnect() {
-        val previous = descriptor ?: return
-        descriptor = null
-        previous.bridge.close()
-        withContext(Dispatchers.EDT) { LspServerManager.getInstance(project).stopServers(PlatformLspSupport::class.java) }
+    /** Starts the LSP client of the IDE for a new endpoint, and stops it when the endpoint goes away. */
+    private suspend fun show(state: LanguageState, folder: ProjectFolder, identity: FolderIdentity) {
+        if (state is LanguageState.Disabled && state.announce) notifyTurnedOff(identity)
+        val endpoint = state.endpoint
+        if (endpoint === descriptor?.endpoint) return
+        descriptor = endpoint?.let { HostedLspDescriptor(project, folder, it) }
+        withContext(Dispatchers.EDT) {
+            val servers = LspServerManager.getInstance(project)
+            servers.stopServers(PlatformLspSupport::class.java)
+            if (endpoint != null) {
+                LOG.info("Language server of ${endpoint.projectId} ready on port ${endpoint.port}; checking open files.")
+                servers.startServersIfNeeded(PlatformLspSupport::class.java)
+            }
+        }
     }
 
     private fun notifyTurnedOff(identity: FolderIdentity) {
@@ -261,25 +151,23 @@ class HostedLanguageServer(private val project: Project, private val scope: Coro
     }
 
     override fun dispose() {
-        descriptor?.bridge?.close()
+        service?.close()
     }
 
     private companion object {
         val LOG = logger<HostedLanguageServer>()
-        const val ENABLE_CHECKS = 9
-        const val ENABLE_CHECK_INTERVAL_MS = 5_000L
     }
 }
 
-/** Connects the IDE's LSP client to the platform through [bridge], naming files the way the server expects. */
+/** Connects the IDE's LSP client to the platform through the bridge of [endpoint], naming files the way the server expects. */
 internal class HostedLspDescriptor(
     project: Project,
-    private val projectId: String,
     private val folder: ProjectFolder,
-    private val init: LspInit,
-    val bridge: LspBridge,
+    val endpoint: LanguageEndpoint,
 ) : ProjectWideLspServerDescriptor(project, "DATAMIMIC") {
-    override val lspCommunicationChannel: LspCommunicationChannel = LspCommunicationChannel.Socket(bridge.port, false)
+    private val projectId = endpoint.projectId
+
+    override val lspCommunicationChannel: LspCommunicationChannel = LspCommunicationChannel.Socket(endpoint.port, false)
 
     // WHY: called often and on the UI thread, so no disk access; [ProjectFolder.pathOf] only looks at the path.
     override fun isSupportedFile(file: VirtualFile): Boolean = file.extension == XML && platformPath(file) != null
@@ -290,11 +178,11 @@ internal class HostedLspDescriptor(
         DocumentUris.pathOf(fileUri, projectId)?.let(folder::resolve)?.let(LocalFileSystem.getInstance()::findFileByNioFile)
             ?: super.findFileByUri(fileUri)
 
-    override fun createInitializationOptions(): Any = JsonParser.parseString(init.initializationOptions(bridge.secret))
+    override fun createInitializationOptions(): Any = JsonParser.parseString(endpoint.initializationOptions())
 
     override fun createInitializeParams(): InitializeParams = super.createInitializeParams().apply {
-        rootUri = init.rootUri
-        workspaceFolders = listOf(WorkspaceFolder(init.rootUri, presentableName))
+        rootUri = endpoint.rootUri
+        workspaceFolders = listOf(WorkspaceFolder(endpoint.rootUri, presentableName))
     }
 
     private fun platformPath(file: VirtualFile): String? = file.toNioPathOrNull()?.let(folder::pathOf)

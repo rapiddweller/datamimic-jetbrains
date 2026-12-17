@@ -33,8 +33,11 @@ import com.rapiddweller.datamimic.core.SessionExpiredException
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.generation.GenerationApi
 import com.rapiddweller.datamimic.core.generation.GenerationService
+import com.rapiddweller.datamimic.core.lsp.LanguageBridge
+import com.rapiddweller.datamimic.core.lsp.LanguagePlatform
 import com.rapiddweller.datamimic.core.lsp.LspApi
 import com.rapiddweller.datamimic.core.lsp.LspBridge
+import com.rapiddweller.datamimic.core.lsp.LspInit
 import com.rapiddweller.datamimic.core.lsp.LspLink
 import com.rapiddweller.datamimic.core.mcp.McpAccess
 import com.rapiddweller.datamimic.core.mcp.McpCredentialLock
@@ -101,7 +104,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     val workspace = WorkspaceApi(transport)
     val uploads = UploadTaskApi(transport)
     val generation = GenerationApi(transport)
-    val lsp = LspApi(transport)
+    private val lsp = LspApi(transport)
     private val locks = LocksApi(transport)
     private val mcpAccess = McpAccess(
         ProjectTokensApi(transport), ApplicationInfo.getInstance().build.productCode,
@@ -239,9 +242,15 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         }
     }
 
-    /** A bridge from the IDE's LSP client to the hosted language server of [projectId]; close it when done. */
-    fun lspBridge(projectId: String, onRejected: () -> Unit, onLink: (LspLink) -> Unit, log: (String) -> Unit): LspBridge =
-        LspBridge(http, sessions, transport.clientBindingId, projectId, onRejected, onLink, log)
+    /** The platform calls of the language server connections of all windows. */
+    val language: LanguagePlatform = object : LanguagePlatform {
+        override fun init(projectId: String): LspInit = lsp.init(projectId)
+
+        override fun setEnabled(projectId: String, enabled: Boolean) = lsp.setEnabled(projectId, enabled)
+
+        override fun openBridge(projectId: String, onRejected: () -> Unit, onLink: (LspLink) -> Unit, log: (String) -> Unit): LanguageBridge =
+            LspBridge(http, sessions, transport.clientBindingId, projectId, onRejected, onLink, log)
+    }
 
     fun existingWorkspace(projectId: String): WorkspaceSession? = lifecycle.workspace(projectId)
 

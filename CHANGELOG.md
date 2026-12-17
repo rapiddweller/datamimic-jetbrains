@@ -15,6 +15,7 @@
 - Tell in the console of a DATAMIMIC run configuration when the generation did not start, for example after *Cancel* in the confirmation. Before, the console showed "Starting … generation…" after the process ended.
 - Send a stop of a generation task only once, and only when the platform lists the task as queued or running. Before, the plugin also sent a stop for a task that was finishing, had ended, or was not listed yet, and the platform then deleted that task. A second view of the same task also sent a second stop.
 - Disable **Stop** for a task that is not queued or running, and after a stop request until the task ends. A stop of a task that was just started waits up to 10 seconds until the platform lists it. When the plugin does not send the stop, the *Errors* tab tells the reason.
+- Connect the language server when the project is active, and disconnect it when the project closes or the session expires. The status bar shows *not connected* with the reason, for example for a folder of another platform, and *refused* when the platform denies the access. A network error at the start now retries. A failed turn on or turn off shows an error and keeps the state.
 
 ## [0.7.0]
 

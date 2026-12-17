@@ -51,6 +51,14 @@ flowchart LR
   reconnecting, error) with the reason as tooltip. From it, the server can be turned on or off for the project through the platform's
   project API (`PUT /api/v2/projects/<id>` with `config.lsp.enabled`, merged like the platform UI and VS Code do).
   Turning it on waits up to 45 seconds, because each platform process caches "off" for 30 seconds.
+- **Update for #87 (WP6 of #81).** `LanguageService` in `core/lsp` owns the connection, the retries and the setting
+  change. It has no JetBrains dependency. It follows the state of the project in `ProjectLifecycle`: it connects when
+  the project is active and disconnects in every other state. The IDE class `HostedLanguageServer` keeps only the LSP
+  descriptor, the status widget adapter and the URI mapping. It does not follow the sign-in state.
+- **States.** The widget shows `LanguageState`: not connected, off, starting, ready, connected, reconnecting and
+  refused. A folder of another platform shows *not connected* with the reason. A 403 or 404 answer to the start
+  request shows *refused*. A failed setting change keeps the state and shows an error notification. A network error
+  at the first start now also retries, as after a lost connection.
 - **Visible failures.** Every reason the server does not start or ends shows in the widget, and is written to the IDE
   log (`HostedLanguageServer`, including the bridge's handshake status); nothing is swallowed.
 - **Optional.** Everything that touches the LSP API lives in `datamimic-lsp.xml`, loaded only when the IDE has
