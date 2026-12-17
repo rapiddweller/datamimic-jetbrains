@@ -62,6 +62,37 @@ flowchart LR
   stay in the folder and upload after signing in again. Closing a window disconnects synchronously (at most 10 s).
 - If a replacement token cannot be created, agents retain the current valid token and the plugin reports the failure.
 
+### Lifecycle owner
+
+`ProjectLifecycle` (`core/project`) is the only owner of the steps above. It keeps one `ProjectState` for each
+platform project. All windows of a project share it, and a counter of windows decides the last close.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inactive
+    Inactive --> Preparing: Open Project
+    Preparing --> Prepared: Folder synced, Junie written
+    Preparing --> Inactive: Failure
+    Prepared --> Activating: IDE opens the window
+    Prepared --> Closing: Open abandoned
+    Inactive --> Activating: Window opens an existing folder
+    Activating --> Active: Workspace and agents connected
+    Activating --> Inactive: Failure, cleanup done
+    Active --> Suspended: Session expires
+    Suspended --> Activating: Sign in again
+    Active --> Closing: Close, sign out, other platform
+    Suspended --> Closing
+    Closing --> Inactive
+```
+
+- Junie has one preparation path. `prepareOpen` writes Junie with `completeSetup = false`. `activate` uses the same
+  `AgentConnection`, so the token stays the same and a failed activation removes the Junie entry.
+- A window that opens an existing folder writes Junie only after it took the workspace.
+- A deliberate sign-out goes through `ProjectLifecycle.signOut`. The session ends only after the agents and the
+  workspaces closed.
+- Not verified: Junie of a supported version reads `.junie/mcp/mcp.json` in time when the startup activity writes it
+  for a reopened folder.
+
 ## Consequences
 
 - Agent sessions that are already running pick up a new or renewed token only after a restart. The previous token has
@@ -87,7 +118,12 @@ flowchart LR
 
 - `McpTest`: Junie and AI Assistant configuration ownership, token replacement and removal, routing publication,
   migration of older plugin rules, symlink/tracked-file safety, and the canonical build/dry-run/commit instructions.
-- `AgentConnectionTest`: renewal and last-window cleanup ordering.
+- `ProjectLifecycleTest`: open with a reused Junie token, abandoned open, reopen after a restart, failed activation
+  after Junie was written, session expiry and new sign-in, sign-out with two windows, sign-in to another platform, and
+  close of the last window.
+- `AgentConnectionTest`: renewal retries, partial agent failures and reverse cleanup order.
+- `ProjectArchitectureTest`: no code outside `ProjectLifecycle` makes an agent connection, keeps workspaces, publishes
+  a token or signs out.
 - `AgentDiscoveryTest`, `AgentVfsTest`, and `AiAssistantSettingsTest`: pre-open publication, IDE file refresh, and the
   default-off project setting.
 - Manual release check: open a fresh DATAMIMIC project and start new Junie and AI Assistant chats; existing chats may

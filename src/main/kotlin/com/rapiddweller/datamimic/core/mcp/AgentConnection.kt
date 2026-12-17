@@ -43,44 +43,33 @@ class McpRenewalSchedule(private val clock: Clock = Clock.systemUTC()) {
     }
 }
 
-/** The platform project of one IDE window and the agents pointed at its MCP server. Blocking; call off the UI thread. */
+/**
+ * The agent registrations of one platform project: which agents have its MCP server. It does not take or close the
+ * workspace; the project lifecycle does that. Blocking; call off the UI thread.
+ */
 class AgentConnection(
-    /** Takes the project's workspace (files, locks, live updates) on the platform. */
-    private val activate: (projectId: String) -> Unit,
-    /** Gives it back; [beforeLastDeactivate] runs before the last window releases its workspace. */
-    private val deactivate: (projectId: String, beforeLastDeactivate: () -> Unit) -> Unit,
-    private val server: (projectId: String, publish: (McpServer) -> Unit) -> McpServer,
-    private val agents: () -> List<McpAgent>,
+    /** Gets a valid project token and runs `publish` with it. `completeSetup = false` keeps the previous token. */
+    private val server: (completeSetup: Boolean, publish: (McpServer) -> Unit) -> McpServer,
     /** Receives one line for each agent whose configuration removal failed. The configuration can still hold a valid token. */
     private val cleanupFailed: (failures: List<String>) -> Unit = {},
 ) {
-    var activeProjectId: String? = null
-        private set
-
     private var registeredAgents = emptyList<McpAgent>()
 
-    /** Takes [projectId]'s workspace once, then points the agents at it; again later, e.g. with a renewed token. */
+    /**
+     * Points [agents] at the MCP server, and again later, for example with a renewed token. It first unregisters the
+     * agents that are not in [agents] anymore. A registration of an earlier call stays until a new one replaces it.
+     */
     @Synchronized
-    fun connect(projectId: String): Publication {
-        check(activeProjectId == null || activeProjectId == projectId) { "A window stays with one platform project." }
-        if (activeProjectId == null) {
-            activate(projectId)
-            activeProjectId = projectId
-        }
-        return publish(projectId)
-    }
-
-    private fun publish(projectId: String): Publication {
-        val availableAgents = agents()
-        val removedAgents = registeredAgents.filter { registered -> availableAgents.none { it.displayName == registered.displayName } }
+    fun publish(agents: List<McpAgent>, completeSetup: Boolean = true): Publication {
+        val removedAgents = registeredAgents.filter { registered -> agents.none { it.displayName == registered.displayName } }
         unregister(removedAgents)
         registeredAgents = registeredAgents - removedAgents.toSet()
-        if (availableAgents.isEmpty()) return Publication(null, emptyList(), emptyList())
+        if (agents.isEmpty()) return Publication(null, emptyList(), emptyList())
         var outcomes = emptyMap<McpAgent, Result<List<String>>>()
         var agentFailures = emptyList<String>()
         val current = try {
-            server(projectId) { credential ->
-                outcomes = availableAgents.associateWith { agent -> runCatching { agent.register(credential) } }
+            server(completeSetup) { credential ->
+                outcomes = agents.associateWith { agent -> runCatching { agent.register(credential) } }
                 val successful = outcomes.filterValues { it.isSuccess }.keys
                 registeredAgents = registeredAgents.filter { previous -> successful.none { it.displayName == previous.displayName } } + successful
                 agentFailures = outcomes.mapNotNull { (agent, outcome) -> outcome.exceptionOrNull()?.let { "${agent.displayName}: ${it.message}" } }
@@ -103,7 +92,7 @@ class AgentConnection(
             outcomes.flatMap { (agent, outcome) -> outcome.getOrNull().orEmpty().map { "${agent.displayName}: $it" } })
     }
 
-    /** Disconnects the agents but keeps the workspace, e.g. while the session is expired. */
+    /** Removes every registration, for example when the project closes or the session expires. */
     @Synchronized
     fun unregisterAgents() {
         if (registeredAgents.isEmpty()) return
@@ -126,12 +115,5 @@ class AgentConnection(
             }
         }
         if (failures.isNotEmpty()) runCatching { cleanupFailed(failures) }
-    }
-
-    /** Leaves the active project completely: agents first, then the workspace. */
-    @Synchronized
-    fun leave() {
-        activeProjectId?.let { projectId -> deactivate(projectId, ::unregisterAgents) }
-        activeProjectId = null
     }
 }

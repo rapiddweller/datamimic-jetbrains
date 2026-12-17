@@ -24,10 +24,8 @@ class AgentDiscoveryTest {
     @Test
     fun `a platform project publishes its scoped Junie configuration`() {
         val projectDir = temp.newFolder("platform-project").toPath()
-        registerJunieProject(
-            projectDir,
-            path = null,
-            server = McpServer(
+        junieAgent(projectDir, path = null).register(
+            McpServer(
                 "https://dm.example/api/v2/mcp/projects/project-1",
                 mapOf("Authorization" to "Bearer token", "X-DATAMIMIC-Client-Binding" to "binding"),
                 Instant.EPOCH,

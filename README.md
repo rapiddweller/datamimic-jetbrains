@@ -92,11 +92,13 @@ flowchart TB
     RC["Run configuration: generation"]
     GL["GenerationLauncher: save, sync, dispatch"]
     FL["File listener, write access, banners"]
-    AP["ActiveProject: window and folder, agents"]
+    AP["ActiveProject: window notifications, banners"]
     LSP["HostedLanguageServer: LSP API"]
   end
   subgraph core["core: no IntelliJ imports, plain JUnit"]
     HTTP["PlatformHttp and SessionService"]
+    PL["ProjectLifecycle: open, activate, close, sign-out"]
+    MCP["AgentConnection and McpAccess: agents, tokens"]
     WS["WorkspaceSession: tree, event stream, locks, uploads"]
     SY["ProjectSync and ProjectFolder: three-way sync"]
     GEN[GenerationApi]
@@ -105,6 +107,9 @@ flowchart TB
   end
   TW --> GL
   RC --> GL
+  AP --> PL
+  PL --> WS
+  PL --> MCP
   ide --> core
   GL --> GEN
   GEN --> GR
