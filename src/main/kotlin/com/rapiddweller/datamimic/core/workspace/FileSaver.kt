@@ -49,34 +49,27 @@ internal class FileSaver(
     private val onIdle: (path: String) -> Unit,
     private val accepting: () -> Boolean = { true },
 ) {
-    private val unconfirmed = mutableMapOf<String, ByteArray>()
-
-    /** Uploaded, but the version it produced is not read yet: path → SHA-256 of the uploaded bytes. The lease is kept until it is. */
-    private val versionUnknown = mutableMapOf<String, String>()
-    private val states = mutableMapOf<String, UploadState>()
-    private val running = mutableSetOf<String>()
-    private val retryableFailures = mutableSetOf<String>()
-    private val recoveryRequested = mutableSetOf<String>()
+    private val records = mutableMapOf<String, UploadRecord>()
 
     @Synchronized
-    fun state(path: String): UploadState = states[path] ?: UploadState.Synced
+    fun state(path: String): UploadState = records[path]?.state ?: UploadState.Synced
 
     @Synchronized
-    fun unconfirmedPaths(): Set<String> = unconfirmed.keys.toSet()
+    fun unconfirmedPaths(): Set<String> = records.filterValues { it.pending != null }.keys
 
     /** Releasing the lease now would let another client write before this IDE knows the version it is based on. */
     @Synchronized
-    fun needsLease(path: String): Boolean = path in unconfirmed || path in versionUnknown
+    fun needsLease(path: String): Boolean = records[path]?.needsLease == true
 
     @Synchronized
-    fun isUploading(): Boolean = running.isNotEmpty()
+    fun isUploading(): Boolean = records.values.any { it.running }
 
     @Synchronized
-    fun isUploading(path: String): Boolean = path in running
+    fun isUploading(path: String): Boolean = records[path]?.running == true
 
     fun save(path: String, bytes: ByteArray) {
         if (!accepting()) return
-        synchronized(this) { unconfirmed[path] = bytes }
+        synchronized(this) { record(path).pending = bytes }
         upload(path)
     }
 
@@ -86,8 +79,8 @@ internal class FileSaver(
     fun retryTransientFailures() {
         if (!accepting()) return
         val failed = synchronized(this) {
-            running.forEach(recoveryRequested::add)
-            retryableFailures.toList()
+            records.values.filter { it.running }.forEach { it.retryRequested = true }
+            records.filterValues { it.failure?.retryable == true }.keys.toList()
         }
         failed.forEach(::upload)
     }
@@ -98,17 +91,19 @@ internal class FileSaver(
      */
     @Synchronized
     fun stopWaitingForVersion(path: String) {
-        if (path !in running && path !in unconfirmed) versionUnknown.remove(path)
+        val record = records[path] ?: return
+        if (!record.running && record.pending == null) {
+            record.acceptedHash = null
+            forgetIfSynced(path)
+        }
     }
 
     /** Forgets the upload state of [path]; its local file stays and is compared with the platform again. */
     fun discard(path: String) {
         synchronized(this) {
             // WHY: an upload in flight could still land after the re-read and silently replace the reloaded version.
-            check(path !in running) { "The file is still being saved to the platform. Try again in a moment." }
-            unconfirmed.remove(path)
-            states.remove(path)
-            versionUnknown.remove(path)
+            check(records[path]?.running != true) { "The file is still being saved to the platform. Try again in a moment." }
+            records.remove(path)
         }
         onStateChanged(path)
         onIdle(path)
@@ -117,9 +112,10 @@ internal class FileSaver(
     private fun upload(path: String) {
         if (!accepting()) return
         synchronized(this) {
-            if (!running.add(path)) return
-            retryableFailures.remove(path)
-            states[path] = UploadState.Uploading
+            val record = record(path)
+            if (record.running) return
+            record.running = true
+            record.failure = null
         }
         onStateChanged(path)
         scope.launch(Dispatchers.IO) {
@@ -128,8 +124,8 @@ internal class FileSaver(
             var retryable = false
             try {
                 while (true) {
-                    if (synchronized(this@FileSaver) { path in versionUnknown }) adoptUploadedVersion(path)
-                    val bytes = synchronized(this@FileSaver) { unconfirmed[path] } ?: break
+                    if (synchronized(this@FileSaver) { records.getValue(path).acceptedHash != null }) adoptUploadedVersion(path)
+                    val bytes = synchronized(this@FileSaver) { records.getValue(path).pending } ?: break
                     put(path, bytes)
                 }
             } catch (e: CancellationException) {
@@ -138,27 +134,20 @@ internal class FileSaver(
                 failed = true
                 val failure = e.failure()
                 retryable = e.isRetryable()
-                synchronized(this@FileSaver) {
-                    states[path] = UploadState.Failed(failure, failureMessage(path, e))
-                    if (retryable) retryableFailures += path else retryableFailures -= path
-                }
+                val message = failureMessage(path, e)
+                synchronized(this@FileSaver) { records.getValue(path).failure = RecordedFailure(UploadState.Failed(failure, message), retryable) }
                 if (failure == UploadFailure.LOCK_LOST) locks.drop(path)
                 onStateChanged(path)
             } finally {
-                // WHY: decided together with leaving `running`, so a save that arrived after the loop's last check is not stranded.
+                // WHY: decided together with leaving the running phase, so a save that arrived after the loop's last check is not stranded.
                 val again = synchronized(this@FileSaver) {
-                    running.remove(path)
-                    if (!isActive) {
-                        false
-                    } else if (!failed) {
-                        states.remove(path)
-                        retryableFailures.remove(path)
-                        recoveryRequested.remove(path)
-                    } else {
-                        val requested = recoveryRequested.remove(path)
-                        recover = retryable && requested
-                    }
-                    !failed && path in unconfirmed
+                    val record = records.getValue(path)
+                    record.running = false
+                    recover = failed && retryable && record.retryRequested
+                    record.retryRequested = false
+                    val pendingAgain = !failed && record.pending != null
+                    forgetIfSynced(path)
+                    pendingAgain
                 }
                 onStateChanged(path)
                 if ((recover || again) && isActive) upload(path) else if (!needsLease(path)) onIdle(path)
@@ -172,9 +161,10 @@ internal class FileSaver(
         val base = bases.get(path)
         if (base == null) api.create(ref, bytes) else api.update(ref, bytes, base.etag, locks.lease(path).generation)
         synchronized(this) {
+            val record = records.getValue(path)
             // WHY: identity, not equality: a newer save that arrived during the upload must still be uploaded.
-            if (unconfirmed[path] === bytes) unconfirmed.remove(path)
-            versionUnknown[path] = sha256(bytes)
+            if (record.pending === bytes) record.pending = null
+            record.acceptedHash = sha256(bytes)
         }
         // WHY: the old base names a version that no longer exists; a crash now leaves no base, and the next sync compares contents.
         bases.remove(path)
@@ -184,7 +174,9 @@ internal class FileSaver(
     private suspend fun adoptUploadedVersion(path: String) {
         val next = readVersion(path) ?: throw IllegalStateException("The platform listed no version for $path after saving.")
         synchronized(this) {
-            versionUnknown.remove(path)?.let { bases.set(path, FileBase(next, it)) }
+            val record = records.getValue(path)
+            record.acceptedHash?.let { bases.set(path, FileBase(next, it)) }
+            record.acceptedHash = null
         }
     }
 
@@ -204,8 +196,15 @@ internal class FileSaver(
 
     private fun failureMessage(path: String, error: Exception): String {
         val detail = error.message ?: error.javaClass.simpleName
-        val saved = synchronized(this) { path in versionUnknown && path !in unconfirmed }
+        val saved = synchronized(this) { records[path]?.let { it.acceptedHash != null && it.pending == null } == true }
         return if (saved) "Saved, but the platform's new version could not be read ($detail). Retry to continue editing." else detail
+    }
+
+    private fun record(path: String): UploadRecord = records.getOrPut(path, ::UploadRecord)
+
+    /** Drops the record of [path] when it holds nothing, so that only files with upload work keep one. */
+    private fun forgetIfSynced(path: String) {
+        if (records[path]?.synced == true) records.remove(path)
     }
 
     private companion object {
@@ -222,3 +221,32 @@ internal class FileSaver(
         else -> UploadFailure.OTHER
     }
 }
+
+/**
+ * The upload state of one file. A file without a record is synced. Read and change it only while holding the lock of
+ * its [FileSaver].
+ */
+private class UploadRecord {
+    /** The newest saved bytes that the platform has not confirmed yet. */
+    var pending: ByteArray? = null
+
+    /** SHA-256 of bytes that the platform accepted, while the version they produced is not read yet. */
+    var acceptedHash: String? = null
+
+    /** An upload coroutine owns this file. */
+    var running = false
+
+    /** The last upload failed; cleared when the next upload starts. */
+    var failure: RecordedFailure? = null
+
+    /** A live recovery asked for another try while the upload ran; only set while [running]. */
+    var retryRequested = false
+
+    val state: UploadState get() = failure?.state ?: if (running) UploadState.Uploading else UploadState.Synced
+
+    val needsLease: Boolean get() = pending != null || acceptedHash != null
+
+    val synced: Boolean get() = !needsLease && !running && failure == null
+}
+
+private class RecordedFailure(val state: UploadState.Failed, val retryable: Boolean)

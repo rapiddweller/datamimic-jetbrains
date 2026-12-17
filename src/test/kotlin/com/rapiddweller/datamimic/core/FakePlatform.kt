@@ -92,6 +92,15 @@ class FakePlatform : AutoCloseable {
     val generationRequests = CopyOnWriteArrayList<String>()
     val generationSearchRequests = CopyOnWriteArrayList<String>()
     val cancelledGenerationTasks = CopyOnWriteArrayList<String>()
+
+    /** Every cancel request, also a failed one. */
+    @Volatile var cancelRequests = 0
+
+    /** The next N cancel requests fail with 503. */
+    @Volatile var failingGenerationCancels = 0
+
+    /** Holds each cancel request until it opens. */
+    @Volatile var cancelGate: CountDownLatch? = null
     val artifactMetadataPaths = CopyOnWriteArrayList<String>()
     val artifactDownloadPaths = CopyOnWriteArrayList<String>()
     @Volatile var generationStatusReads = 0
@@ -481,6 +490,12 @@ class FakePlatform : AutoCloseable {
         }
         authenticated("/api/v2/projects/p1/tasks/latest/artifacts/operate") { exchange -> operate(exchange) }
         authenticated("/api/v2/tasks/generation-1/cancel") { exchange ->
+            cancelRequests++
+            cancelGate?.await(5, TimeUnit.SECONDS)
+            if (failingGenerationCancels > 0) {
+                failingGenerationCancels--
+                return@authenticated exchange.error(503, "SERVICE_UNAVAILABLE", "Cancel temporarily unavailable")
+            }
             cancelledGenerationTasks += "generation-1"
             generationStatus = "CANCELLED"
             exchange.respond(200, """{"message":"successfully canceled task.id=generation-1"}""")

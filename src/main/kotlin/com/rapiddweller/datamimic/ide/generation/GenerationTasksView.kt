@@ -157,8 +157,9 @@ internal class GenerationTasksView(private val project: Project, parentScope: Co
         val state = DatamimicPlatform.getInstance().state.value
         if (state is AuthState.SignedIn && state.origin == identity.origin) {
             bind(state)
-            binding?.let { select(it, run.taskId, run) }
+            binding?.let { select(it, run.taskId, run) } ?: run.close()
         } else {
+            run.close()
             clear("Tasks unavailable. Sign in to the active project.")
         }
     }
@@ -215,7 +216,11 @@ internal class GenerationTasksView(private val project: Project, parentScope: Co
     }
 
     private fun select(target: GenerationBinding, taskId: String, suppliedRun: GenerationRun?) {
-        if (binding != target || selectedTaskId == taskId && detail != null) return
+        if (binding != target || selectedTaskId == taskId && detail != null) {
+            // WHY: the caller handed this view a holder of the run; a view that does not show it gives the holder back.
+            suppliedRun?.close()
+            return
+        }
         selectedTaskId = taskId
         val row = (0 until tasks.size()).firstOrNull { tasks.getElementAt(it).taskId == taskId }
         if (row == null) list.clearSelection() else list.selectedIndex = row
