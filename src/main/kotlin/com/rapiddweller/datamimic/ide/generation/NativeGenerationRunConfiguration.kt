@@ -25,6 +25,7 @@ import com.intellij.openapi.util.NotNullLazyValue
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.ui.components.JBLabel
 import com.rapiddweller.datamimic.core.generation.GenerationRun
+import com.rapiddweller.datamimic.core.generation.StopState
 import com.rapiddweller.datamimic.core.generation.TaskType
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
@@ -163,31 +164,30 @@ private class GenerationState(
     }
 }
 
-/** Stop is a Platform cancellation; detach and result-view close only stop local observation. */
+/**
+ * Stop is a Platform cancellation; detach and result-view close only stop local observation. The stop state of a
+ * started run belongs to its [GenerationRun]; this handler keeps only a stop that came before the run existed.
+ */
 internal class ServerGenerationProcessHandler(
     private val detachView: () -> Unit,
     private val stopFailed: (Throwable) -> Unit,
-    private val cancel: (GenerationRun, (Throwable) -> Unit) -> Unit = { value, failed ->
-        DatamimicPlatform.getInstance().scope.launch(Dispatchers.IO) {
-            try {
-                value.stop()
-            } catch (e: Exception) {
-                failed(e)
-            }
-        }
-    },
+    /** Runs the blocking stop call off the UI thread. */
+    private val background: (() -> Unit) -> Unit = { call -> DatamimicPlatform.getInstance().scope.launch(Dispatchers.IO) { call() } },
 ) : NopProcessHandler() {
-    private var stopped = false
+    /** The user stopped the process before the dispatch returned a run. */
+    private var stoppedBeforeStart = false
     private var detached = false
-    private var cancelRequested = false
     private var run: GenerationRun? = null
 
-    fun accepting(): Boolean = synchronized(this) { !stopped && !detached }
+    /** Local observation ended: the console was closed or the process detached. The platform task keeps running. */
+    val observationDetached: Boolean get() = synchronized(this) { detached }
+
+    fun accepting(): Boolean = synchronized(this) { !stoppedBeforeStart && !detached }
 
     fun started(value: GenerationRun): Boolean {
         val cancel = synchronized(this) {
             run = value
-            stopped && !detached
+            stoppedBeforeStart && !detached
         }
         if (cancel) requestStop(value)
         return synchronized(this) { !detached }
@@ -195,8 +195,7 @@ internal class ServerGenerationProcessHandler(
 
     override fun destroyProcessImpl() {
         val current = synchronized(this) {
-            stopped = true
-            run
+            run.also { if (it == null) stoppedBeforeStart = true }
         }
         current?.let(::requestStop)
     }
@@ -229,16 +228,14 @@ internal class ServerGenerationProcessHandler(
     }
 
     private fun requestStop(value: GenerationRun) {
-        val first = synchronized(this) {
-            if (cancelRequested || detached) false else {
-                cancelRequested = true
-                true
+        // WHY: the run sends at most one stop call; this check only saves a launch.
+        if (synchronized(this) { detached } || value.stopState != StopState.NOT_REQUESTED) return
+        background {
+            try {
+                value.stop()
+            } catch (e: Exception) {
+                stopFailed(e)
             }
-        }
-        if (!first) return
-        cancel(value) { error ->
-            synchronized(this) { cancelRequested = false }
-            stopFailed(error)
         }
     }
 }

@@ -13,6 +13,8 @@
 - Write the Junie configuration once when a window opens a project folder. Before, the window wrote it a second time outside the agent connection.
 - Close the agents and workspaces of all projects before a sign-out ends the session. One project lifecycle now opens, activates and closes each project.
 - Tell in the console of a DATAMIMIC run configuration when the generation did not start, for example after *Cancel* in the confirmation. Before, the console showed "Starting … generation…" after the process ended.
+- Send a stop of a generation task only once, and only when the platform lists the task as queued or running. Before, the plugin also sent a stop for a task that was finishing, had ended, or was not listed yet, and the platform then deleted that task. A second view of the same task also sent a second stop.
+- Disable **Stop** for a task that is not queued or running, and after a stop request until the task ends. A stop of a task that was just started waits up to 10 seconds until the platform lists it. When the plugin does not send the stop, the *Errors* tab tells the reason.
 
 ## [0.7.0]
 

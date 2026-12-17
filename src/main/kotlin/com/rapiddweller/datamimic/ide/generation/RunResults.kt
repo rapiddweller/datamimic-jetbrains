@@ -25,6 +25,7 @@ import com.intellij.util.ui.JBUI
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.generation.GenerationSnapshot
 import com.rapiddweller.datamimic.core.generation.PreviewContent
+import com.rapiddweller.datamimic.core.generation.StopState
 import com.rapiddweller.datamimic.core.generation.TaskStatus
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.ide.ToolWindowScope
@@ -171,11 +172,11 @@ internal class RunResultView(
     private var artifactBrowser: ArtifactBrowser? = null
     private var observation: Job? = null
     private var actionError: Throwable? = null
-    private var stopping = false
-    private var stopRequested = false
+    private var lastSnapshot: GenerationSnapshot? = null
+
+    /** This view calls [completed] once, even when it renders the terminal status again for a log that is not complete. */
     private var completionReported = false
-    // UNKNOWN/no snapshot is active, like GenerationSnapshot.active.
-    private var active = true
+    private var disposed = false
 
     init {
         val identity = JPanel(FlowLayout(FlowLayout.LEFT, 6, 2)).apply {
@@ -213,26 +214,31 @@ internal class RunResultView(
     fun start() = observe()
 
     private fun stopServerRun() {
-        if (stopping || !current()) return
-        stopping = true
-        stopRequested = nativeStop != null
+        if (run.stopState != StopState.NOT_REQUESTED || !current()) return
         stop.isEnabled = false
-        retry.isEnabled = false
         nativeStop?.let { it(); return }
+        retry.isEnabled = false
+        // WHY: a render during the call must not enable Retry; the observation starts again after the call.
         observation?.cancel()
         scope.launch {
             val error = runCatching { withContext(Dispatchers.IO) { run.stop() } }.exceptionOrNull()
             withContext(Dispatchers.EDT) {
-                stopping = false
                 actionError = error
                 retry.isEnabled = true
+                updateStop()
+                // WHY: shows the stop result without waiting for the next refresh interval.
                 observe()
             }
         }
     }
 
+    /** Stop is possible only while the Platform cancels the task and no stop of it is requested. */
+    private fun updateStop() {
+        stop.isEnabled = lastSnapshot?.stoppable == true && run.stopState == StopState.NOT_REQUESTED
+    }
+
     private fun observe() {
-        if (stopping || !current()) return
+        if (!current()) return
         observation?.cancel()
         observation = scope.launch {
             do {
@@ -251,10 +257,10 @@ internal class RunResultView(
 
     private fun render(snapshot: GenerationSnapshot) {
         if (!current()) return
-        active = snapshot.active
+        lastSnapshot = snapshot
         state.text = "Status: ${snapshot.status ?: "unavailable"}" + if (showElapsed) " · Elapsed: ${snapshot.elapsedMillis / 1_000}s" else ""
-        stop.isEnabled = snapshot.active && !stopping && !stopRequested
-        retry.isEnabled = !stopping
+        updateStop()
+        retry.isEnabled = true
         updateOutput(logScroll, log, snapshot.log.ifBlank { "No log output." })
         updateOutput(errorScroll, errorOutput, errors(snapshot).ifBlank { "No errors." })
         renderPreviews(snapshot.previews, snapshot.previewsLoaded)
@@ -279,9 +285,7 @@ internal class RunResultView(
 
     fun stopFailed(error: Throwable) {
         actionError = error
-        stopping = false
-        stopRequested = false
-        stop.isEnabled = active
+        updateStop()
         retry.isEnabled = true
         updateOutput(errorScroll, errorOutput, "Stop Server Run failed: ${error.message ?: error.javaClass.simpleName}")
     }
@@ -317,6 +321,8 @@ internal class RunResultView(
     }
 
     override fun dispose() {
+        if (disposed) return
+        disposed = true
         run.close()
         observation?.cancel()
         artifactBrowser?.dispose()
@@ -346,14 +352,16 @@ internal class RunResultView(
     }
 }
 
-/** The Run-tool-window console for a native configuration; disposing it only detaches local observation. */
+/**
+ * The Run-tool-window console for a native configuration; disposing it only detaches local observation. Whether the
+ * observation is detached is the state of its [handler]; this console keeps no copy.
+ */
 internal class NativeGenerationConsole(
     private val project: Project,
     private val projectName: String,
     private val scope: CoroutineScope,
     private val handler: ServerGenerationProcessHandler,
 ) : JPanel(BorderLayout()), ExecutionConsole {
-    private var detached = false
     private var view: RunResultView? = null
     private var pendingStopError: Throwable? = null
     private val status = JLabel("Starting $projectName generation…")
@@ -364,13 +372,13 @@ internal class NativeGenerationConsole(
 
     /** The run did not start, so no result view comes. Call on the UI thread. */
     fun notStarted() {
-        if (detached || view != null) return
+        if (handler.observationDetached || view != null) return
         status.text = "The $projectName generation did not start."
     }
 
+    /** Shows [run]. Returns false when the console is detached; the caller then still holds the run and closes it. */
     fun attach(run: GenerationRun): Boolean {
-        if (detached || project.isDisposed) {
-            run.close()
+        if (handler.observationDetached || project.isDisposed) {
             dispose()
             return false
         }
@@ -392,9 +400,8 @@ internal class NativeGenerationConsole(
         }
     }
 
+    /** Removes the result view. The handler calls it once it is detached; calling it again does nothing. */
     fun detach() {
-        if (detached) return
-        detached = true
         view?.dispose()
         view = null
     }
@@ -404,7 +411,7 @@ internal class NativeGenerationConsole(
     override fun getPreferredFocusableComponent(): JComponent = view ?: this
 
     override fun dispose() {
-        if (!detached) handler.detachObservation()
+        handler.detachObservation()
         detach()
     }
 }

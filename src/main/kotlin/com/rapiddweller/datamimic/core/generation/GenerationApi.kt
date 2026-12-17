@@ -64,9 +64,13 @@ private data class GenerateResponse(val returncode: Int, val message: String? = 
 }
 
 @Serializable
-enum class TaskStatus(val terminal: Boolean, val succeeded: Boolean = false) {
-    QUEUED(false),
-    RUNNING(false),
+/**
+ * @param stoppable the Platform cancels a task only in this status. WHY: for every other status its cancel route
+ * deletes the task, also a finished one.
+ */
+enum class TaskStatus(val terminal: Boolean, val succeeded: Boolean = false, val stoppable: Boolean = false) {
+    QUEUED(false, stoppable = true),
+    RUNNING(false, stoppable = true),
     RETRY(false),
     FINALIZING(false),
     SUCCESS(true, succeeded = true),
@@ -168,8 +172,11 @@ sealed interface PreviewContent {
     data class Text(override val name: String, val text: String) : PreviewContent
 }
 
-class GenerationApi(private val http: PlatformHttp) {
-    fun boundTo(origin: PlatformOrigin): GenerationApi = GenerationApi(http.boundTo(origin))
+/**
+ * @param stops the stop state of each task. Every [boundTo] copy shares it, so all runs of one task see one stop request.
+ */
+class GenerationApi(private val http: PlatformHttp, internal val stops: TaskStops = TaskStops()) {
+    fun boundTo(origin: PlatformOrigin): GenerationApi = GenerationApi(http.boundTo(origin), stops)
 
     /** Dispatches a generation run. Its [DispatchResult.taskId] is the platform's only lifecycle identity. */
     fun dispatch(projectId: String, taskType: TaskType): DispatchResult {

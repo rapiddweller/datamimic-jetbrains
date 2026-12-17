@@ -454,6 +454,60 @@ class WorkspaceTest {
     }
 
     @Test
+    fun `an upload in flight shows Uploading, needs the lease, and leaves no state when it is confirmed`() {
+        bases.set(PATH, BASE)
+        val gate = CountDownLatch(1)
+        platform.uploadGate = gate
+
+        saver.save(PATH, "<setup v='1'/>".toByteArray())
+        awaitUntil { platform.uploadsReceived == 1 }
+        assertEquals(UploadState.Uploading, saver.state(PATH))
+        assertTrue(saver.isUploading(PATH))
+        assertTrue(saver.needsLease(PATH))
+        assertEquals(setOf(PATH), saver.unconfirmedPaths())
+        assertThrows(IllegalStateException::class.java) { saver.discard(PATH) }
+
+        gate.countDown()
+        awaitIdle()
+
+        assertEquals(UploadState.Synced, saver.state(PATH))
+        assertFalse(saver.needsLease(PATH))
+        assertTrue(saver.unconfirmedPaths().isEmpty())
+    }
+
+    @Test
+    fun `discarding a failed upload drops its bytes and gives the file back`() {
+        bases.set(PATH, BASE)
+        platform.files[PATH] = "<setup other='1'/>" to "etag-9"
+        val idle = mutableListOf<String>()
+        val discarding = FileSaver(
+            "p1",
+            workspace,
+            locks,
+            bases,
+            refreshedEtag = { workspace.tree("p1").entry(it)?.etag },
+            scope,
+            onStateChanged = {},
+            onIdle = { synchronized(idle) { idle += it } },
+        )
+        discarding.save(PATH, "<setup mine='1'/>".toByteArray())
+        awaitUntil { !discarding.isUploading() }
+        assertTrue(discarding.state(PATH) is UploadState.Failed)
+        assertTrue("failed bytes are kept for retry", discarding.needsLease(PATH))
+        synchronized(idle) { idle.clear() }
+
+        discarding.discard(PATH)
+
+        assertEquals(UploadState.Synced, discarding.state(PATH))
+        assertFalse(discarding.needsLease(PATH))
+        assertTrue(discarding.unconfirmedPaths().isEmpty())
+        assertEquals(listOf(PATH), synchronized(idle) { idle.toList() })
+        discarding.retryTransientFailures()
+        assertFalse("a discarded file is not uploaded again", discarding.isUploading(PATH))
+        assertEquals("<setup other='1'/>", platform.files.getValue(PATH).first)
+    }
+
+    @Test
     fun `a version read that fails once after a successful upload is retried, without uploading twice`() {
         bases.set(PATH, BASE)
         platform.failingTreeReads = 1

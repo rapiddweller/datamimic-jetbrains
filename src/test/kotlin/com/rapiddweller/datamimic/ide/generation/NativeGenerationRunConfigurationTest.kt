@@ -14,6 +14,7 @@ import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.generation.GenerationApi
 import com.rapiddweller.datamimic.core.generation.GenerationRun
+import com.rapiddweller.datamimic.core.generation.StopState
 import com.rapiddweller.datamimic.core.generation.TaskType
 import com.rapiddweller.datamimic.core.generation.TaskStatus
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
@@ -21,6 +22,7 @@ import com.rapiddweller.datamimic.ide.platformTargetError
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.jdom.Element
 import java.net.http.HttpClient
 import javax.swing.JLabel
@@ -127,83 +129,96 @@ class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
     }
 
     fun `test handler uses terminal status and sends one cancellation`() {
-        val handler = ServerGenerationProcessHandler({}, {}) { _, _ -> cancelled++ }
+        val run = generationRun()
+        val handler = ServerGenerationProcessHandler({}, {}, ::runNow)
         handler.startNotify()
-        handler.started(generationRun())
+        handler.started(run)
         handler.destroyProcess()
         handler.destroyProcess()
-        assertEquals(1, cancelled)
+        assertEquals(1, platform().cancelRequests)
+        assertEquals(StopState.REQUESTED, run.stopState)
         assertFalse(handler.isProcessTerminated)
         handler.completed(TaskStatus.CANCELLED)
         assertEquals(1, handler.exitCode)
 
-        val success = ServerGenerationProcessHandler({}, {}) { _, _ -> }
+        val success = ServerGenerationProcessHandler({}, {}, ::runNow)
         success.startNotify()
         success.started(generationRun())
         success.completed(TaskStatus.SUCCESS_WITH_WARNING)
         assertEquals(0, success.exitCode)
     }
 
-    fun `test failed cancellation can retry while duplicate successful stops are deduplicated`() {
-        var requests = 0
-        var failures = 0
-        val handler = ServerGenerationProcessHandler({}, { failures++ }) { _, failed ->
-            requests++
-            if (requests == 1) failed(IllegalStateException("temporary platform error"))
-        }
+    fun `test a stop before the run exists is sent when the run starts`() {
+        val handler = ServerGenerationProcessHandler({}, {}, ::runNow)
         handler.startNotify()
-        handler.started(generationRun())
+        handler.destroyProcess()
+        assertFalse(handler.accepting())
+        assertEquals(0, platform().cancelRequests)
+
+        val run = generationRun()
+        handler.started(run)
+
+        assertEquals(1, platform().cancelRequests)
+        assertEquals(StopState.REQUESTED, run.stopState)
+    }
+
+    fun `test failed cancellation can retry while duplicate successful stops are deduplicated`() {
+        var failures = 0
+        val run = generationRun()
+        platform().failingGenerationCancels = 1
+        val handler = ServerGenerationProcessHandler({}, { failures++ }, ::runNow)
+        handler.startNotify()
+        handler.started(run)
 
         handler.requestStop()
-        assertEquals(1, requests)
+        assertEquals(1, platform().cancelRequests)
         assertEquals(1, failures)
+        assertEquals(StopState.NOT_REQUESTED, run.stopState)
         handler.requestStop()
         handler.requestStop()
-        assertEquals(2, requests)
+        assertEquals(2, platform().cancelRequests)
+        assertEquals(StopState.REQUESTED, run.stopState)
     }
 
     fun `test detach and console close never cancel`() {
         var detached = 0
-        val handler = ServerGenerationProcessHandler({ detached++ }, {}) { _, _ -> cancelled++ }
+        val handler = ServerGenerationProcessHandler({ detached++ }, {}, ::runNow)
         handler.startNotify()
         handler.started(generationRun())
         handler.detachProcess()
         assertEquals(1, detached)
-        assertEquals(0, cancelled)
+        assertEquals(0, platform().cancelRequests)
 
         val scope = CoroutineScope(SupervisorJob())
         lateinit var console: NativeGenerationConsole
-        val consoleHandler = ServerGenerationProcessHandler({ console.detach() }, {}) { _, _ -> cancelled++ }
+        val consoleHandler = ServerGenerationProcessHandler({ console.detach() }, {}, ::runNow)
         console = NativeGenerationConsole(project, "Payments", scope, consoleHandler)
         consoleHandler.startNotify()
         consoleHandler.started(generationRun())
         console.dispose()
-        assertEquals(0, cancelled)
+        assertEquals(0, platform().cancelRequests)
         scope.cancel()
     }
 
     fun `test console close detaches after failed native stop`() {
-        var cancels = 0
         lateinit var console: NativeGenerationConsole
         val scope = CoroutineScope(SupervisorJob())
-        val handler = ServerGenerationProcessHandler({ console.detach() }, {}) { _, failed ->
-            cancels++
-            failed(IllegalStateException("platform unavailable"))
-        }
+        platform().failingGenerationCancels = 1
+        val handler = ServerGenerationProcessHandler({ console.detach() }, {}, ::runNow)
         console = NativeGenerationConsole(project, "Payments", scope, handler)
         handler.startNotify()
         handler.started(generationRun())
         handler.destroyProcess()
         console.dispose()
 
-        assertEquals(1, cancels)
+        assertEquals(1, platform().cancelRequests)
         assertTrue(handler.isProcessTerminated)
         scope.cancel()
     }
 
     fun `test console tells when the generation did not start`() {
         val scope = CoroutineScope(SupervisorJob())
-        val handler = ServerGenerationProcessHandler({}, {}) { _, _ -> cancelled++ }
+        val handler = ServerGenerationProcessHandler({}, {}, ::runNow)
         val console = NativeGenerationConsole(project, "Payments", scope, handler)
         handler.startNotify()
 
@@ -212,12 +227,49 @@ class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
 
         assertEquals("The Payments generation did not start.", console.components.filterIsInstance<JLabel>().single().text)
         assertTrue(handler.isProcessTerminated)
-        assertEquals(0, cancelled)
+        assertEquals(0, platform().cancelRequests)
         console.dispose()
         scope.cancel()
     }
 
-    private var cancelled = 0
+    fun `test a detached console refuses a run and leaves closing it to the caller`() {
+        val scope = CoroutineScope(SupervisorJob())
+        lateinit var console: NativeGenerationConsole
+        val handler = ServerGenerationProcessHandler({ console.detach() }, {}, ::runNow)
+        console = NativeGenerationConsole(project, "Payments", scope, handler)
+        handler.startNotify()
+        handler.detachProcess()
+        assertTrue(handler.observationDetached)
+
+        val run = generationRun()
+        assertFalse(console.attach(run))
+        console.notStarted()
+
+        assertEquals("Starting Payments generation…", console.components.filterIsInstance<JLabel>().single().text)
+        assertEquals("the console did not close the run it refused", TaskStatus.RUNNING, runBlocking { run.refresh() }.status)
+        scope.cancel()
+    }
+
+    fun `test closing the console twice detaches the handler once`() {
+        var detachedViews = 0
+        lateinit var console: NativeGenerationConsole
+        val scope = CoroutineScope(SupervisorJob())
+        val handler = ServerGenerationProcessHandler({ detachedViews++; console.detach() }, {}, ::runNow)
+        console = NativeGenerationConsole(project, "Payments", scope, handler)
+        handler.startNotify()
+
+        console.dispose()
+        console.dispose()
+
+        assertTrue(handler.observationDetached)
+        assertEquals(1, detachedViews)
+        assertEquals(0, platform().cancelRequests)
+        scope.cancel()
+    }
+
+    private fun runNow(call: () -> Unit) = call()
+
+    private fun platform(): FakePlatform = fakePlatform ?: FakePlatform().also { fakePlatform = it }
 
     private fun configuration(
         manager: RunManager,
@@ -234,10 +286,10 @@ class NativeGenerationRunConfigurationTest : BasePlatformTestCase() {
     }
 
     private fun generationRun(): GenerationRun {
-        val platform = fakePlatform ?: FakePlatform().also { fakePlatform = it }
+        val platform = platform()
         val stored = arrayOfNulls<String>(1)
         val sessions = SessionService(HttpClient.newHttpClient(), { stored[0] }, { stored[0] = it })
         sessions.login(platform.origin, "ada@example.com", "secret")
-        return GenerationRun(GenerationApi(PlatformHttp(HttpClient.newHttpClient(), sessions, "binding")), "p1", "task")
+        return GenerationRun(GenerationApi(PlatformHttp(HttpClient.newHttpClient(), sessions, "binding")), "p1", "generation-1")
     }
 }
