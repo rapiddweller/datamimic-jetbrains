@@ -7,7 +7,7 @@ package com.rapiddweller.datamimic.core.creation.street
 import com.rapiddweller.datamimic.core.workspace.UploadFileType
 import kotlinx.serialization.json.JsonObject
 
-/** What [createOnPlatform] asks the platform to create. Each type has its own platform call. */
+/** What [com.rapiddweller.datamimic.core.creation.CreationService.create] asks the platform to create. Each type has its own platform call. */
 sealed interface CreationRequest {
     /** A file from a platform template. [extension] includes the leading dot, for example `.ent.csv`. */
     data class FromTemplate(val dir: String, val name: String, val extension: String) : CreationRequest
@@ -31,7 +31,7 @@ sealed interface CreationRequest {
     ) : CreationRequest
 }
 
-/** The project paths that [createOnPlatform] asks the platform to create, for a preview before the call. */
+/** The project paths that the request asks the platform to create, for a preview before the call. */
 fun CreationRequest.targetPaths(): List<String> = when (this) {
     is CreationRequest.FromTemplate -> listOf(projectPath(dir, name + extension))
     is CreationRequest.FromUpload -> targets

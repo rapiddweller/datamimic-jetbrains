@@ -103,6 +103,7 @@ flowchart TB
     SY["ProjectSync and ProjectFolder: three-way sync"]
     GEN[GenerationApi]
     GR["GenerationRun: status, logs, previews, artifacts"]
+    CR["CreationService: new files on the platform"]
     AR["ArtifactService: list, download, operate"]
     LS["LanguageService: language server connection"]
     BR["LspBridge: TCP to WebSocket"]

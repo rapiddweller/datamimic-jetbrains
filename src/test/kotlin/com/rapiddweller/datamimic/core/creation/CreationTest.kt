@@ -21,12 +21,7 @@ import com.rapiddweller.datamimic.core.creation.street.CreatedFiles
 import com.rapiddweller.datamimic.core.creation.street.CreationRequest
 import com.rapiddweller.datamimic.core.creation.street.MAX_EMBEDDED_BYTES
 import com.rapiddweller.datamimic.core.creation.street.MAX_UPLOAD_BYTES
-import com.rapiddweller.datamimic.core.creation.street.PlatformResult
-import com.rapiddweller.datamimic.core.creation.street.UploadFailedException
-import com.rapiddweller.datamimic.core.creation.street.createOnPlatform
 import com.rapiddweller.datamimic.core.creation.street.embeddedProblem
-import com.rapiddweller.datamimic.core.creation.street.existingTargets
-import com.rapiddweller.datamimic.core.creation.street.pullCreated
 import com.rapiddweller.datamimic.core.creation.street.nameProblem
 import com.rapiddweller.datamimic.core.creation.street.sourceProblem
 import com.rapiddweller.datamimic.core.creation.street.targetPaths
@@ -103,12 +98,26 @@ class CreationTest {
         platform.close()
     }
 
-    private suspend fun platformStep(request: CreationRequest, deadlineMs: Long = 10_000): PlatformResult =
-        createOnPlatform(request, api, uploads, session, pollIntervalMs = 10, deadlineMs = deadlineMs)
+    private fun service(deadlineMs: Long = 10_000, current: () -> WorkspaceSession = { session }) =
+        CreationService(api, uploads, current, pollIntervalMs = 10, deadlineMs = deadlineMs)
 
-    private suspend fun create(request: CreationRequest): CreatedFiles = when (val result = platformStep(request)) {
-        is PlatformResult.Created -> pullCreated(result.paths, session)
-        is PlatformResult.StillRunning -> throw AssertionError("The task still runs: $result")
+    private suspend fun platformStep(request: CreationRequest, deadlineMs: Long = 10_000, onSubmitted: (String) -> Unit = {}): CreationResult {
+        val service = service(deadlineMs)
+        return service.create(service.prepare(request), onSubmitted)
+    }
+
+    private suspend fun create(request: CreationRequest): CreatedFiles {
+        val service = service()
+        val preparation = service.prepare(request)
+        return when (val result = service.create(preparation)) {
+            is CreationResult.Created -> service.pullCreated(preparation, result.paths)
+            else -> throw AssertionError("The file was not created: $result")
+        }
+    }
+
+    private fun pull(paths: List<String>): CreatedFiles = runBlocking {
+        val service = service()
+        service.pullCreated(service.prepare(customers), paths)
     }
 
     private fun source(name: String, content: String = """{"id":1}"""): String =
@@ -128,13 +137,14 @@ class CreationTest {
     }
 
     @Test
-    fun `an existing name fails with 412 and creates nothing locally`() {
+    fun `an existing name is refused with the text of the platform and creates nothing locally`() {
         platform.files[path] = "old" to "etag-1"
 
-        val failure = assertThrows(PlatformException::class.java) { runBlocking { create(customers) } }
+        val result = runBlocking { platformStep(customers) }
 
-        assertEquals(412, failure.status)
-        assertEquals(PlatformErrorCode.FILE_DESTINATION_EXISTS, failure.code)
+        assertEquals(FailureReason.REFUSED, (result as CreationResult.Failed).reason)
+        assertFalse(result.filesCanExist)
+        assertTrue(result.message.isNotBlank())
         assertFalse(Files.exists(folder.root.resolve(path)))
     }
 
@@ -153,10 +163,10 @@ class CreationTest {
     fun `the platform call and the pull can run as two steps`() {
         val result = runBlocking { platformStep(customers) }
 
-        assertEquals(PlatformResult.Created(listOf(path)), result)
+        assertEquals(CreationResult.Created(listOf(path)), result)
         assertFalse(Files.exists(folder.root.resolve(path)))
 
-        val pulled = runBlocking { pullCreated(listOf(path), session) }
+        val pulled = pull(listOf(path))
 
         assertEquals(listOf(CreatedFile(path, folder.root.resolve(path))), pulled)
     }
@@ -196,7 +206,7 @@ class CreationTest {
             // The creation replaces the file on the platform while the local edit waits for its upload.
             platform.files[path] = "new" to "etag-2"
 
-            val pulled = runBlocking { pullCreated(listOf(path), session) }
+            val pulled = pull(listOf(path))
 
             assertEquals(listOf(CreatedFile(path, null)), pulled)
             assertEquals("mine", Files.readString(folder.root.resolve(path)))
@@ -378,14 +388,14 @@ class CreationTest {
         val request = flow("a.json", "Model and Template from JSON").toRequest("data", "customers")
         platform.files["data/customers.xml"] = "<setup/>" to "etag-1"
 
-        assertEquals(listOf("data/customers.xml"), runBlocking { existingTargets(request, api, session) })
+        assertEquals(listOf("data/customers.xml"), runBlocking { service().prepare(request).existing })
 
         // WHY: tree() fills the cache and, unlike refreshTree(), starts no sync pass that refreshes it again.
         session.tree()
         platform.files["data/customers.template.json"] = "{}" to "etag-1"
 
         assertNull(session.tree().entry("data/customers.template.json"))
-        assertEquals(listOf("data/customers.xml", "data/customers.template.json"), runBlocking { existingTargets(request, api, session) })
+        assertEquals(listOf("data/customers.xml", "data/customers.template.json"), runBlocking { service().prepare(request).existing })
     }
 
     @Test
@@ -424,7 +434,7 @@ class CreationTest {
     fun `a model upload sends the generation mode in lower case`() {
         val request = flow(source("orders.xml"), "Model from XML").toRequest("", "orders", mapOf("generation_mode" to "synthetic"))
 
-        assertEquals(PlatformResult.Created(listOf("orders.xml")), runBlocking { platformStep(request) })
+        assertEquals(CreationResult.Created(listOf("orders.xml")), runBlocking { platformStep(request) })
 
         val start = platform.uploadTaskStarts.single()
         assertEquals("xml_generate_model", start.fileType)
@@ -433,25 +443,123 @@ class CreationTest {
     }
 
     @Test
-    fun `a failed upload task throws the text of the platform`() {
+    fun `a failed upload task fails with the text of the platform and tells that files can exist`() {
         platform.uploadTaskFailure = "Invalid JSON data: line 1"
         val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
 
-        val failure = assertThrows(UploadFailedException::class.java) { runBlocking { platformStep(request) } }
+        val result = runBlocking { platformStep(request) }
 
-        assertEquals("Invalid JSON data: line 1", failure.message)
+        assertEquals(CreationResult.Failed(FailureReason.TASK_FAILED, "Invalid JSON data: line 1", filesCanExist = true), result)
     }
 
     @Test
-    fun `a run in progress for the same target is a platform error with its code`() {
+    fun `a run in progress for the same target fails as already running`() {
         platform.uploadStartRefusal = Triple(409, "UPLOAD_GENERATE_ALREADY_RUNNING", "A run is in progress")
         val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
 
-        val failure = assertThrows(PlatformException::class.java) { runBlocking { platformStep(request) } }
+        val result = runBlocking { platformStep(request) }
 
-        assertEquals(409, failure.status)
-        assertEquals(PlatformErrorCode.UPLOAD_GENERATE_ALREADY_RUNNING, failure.code)
-        assertEquals("A run is in progress", failure.detail)
+        assertEquals(CreationResult.Failed(FailureReason.ALREADY_RUNNING, "A run is in progress", filesCanExist = false), result)
+    }
+
+    @Test
+    fun `a 4xx answer to the upload start is refused, a 502 to 504 answer is unknown, and a 500 answer fails`() {
+        val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
+        val result = { status: Int ->
+            platform.uploadStartRefusal = Triple(status, "SOME_CODE", "Answer $status")
+            runBlocking { platformStep(request) }
+        }
+
+        assertEquals(CreationResult.Failed(FailureReason.REFUSED, "Answer 400", filesCanExist = false), result(400))
+        listOf(502, 503, 504).forEach { assertTrue("$it", result(it) is CreationResult.SubmissionUnknown) }
+        assertEquals(FailureReason.ERROR, (result(500) as CreationResult.Failed).reason)
+        assertTrue(platform.uploadTaskStarts.isEmpty())
+    }
+
+    @Test
+    fun `a platform that cannot be reached gets nothing, and the result says that the request was not sent`() {
+        val service = service()
+        val preparation = runBlocking { service.prepare(customers) }
+        platform.close()
+
+        val result = runBlocking { service.create(preparation) }
+
+        assertEquals(FailureReason.NOT_SENT, (result as CreationResult.Failed).reason)
+        assertFalse(result.filesCanExist)
+    }
+
+    @Test
+    fun `the failure of a sent request is classified by what the plugin knows about the submission`() {
+        val notSent = listOf(
+            java.net.ConnectException("refused"),
+            java.net.http.HttpConnectTimeoutException("connect timed out"),
+            java.net.UnknownHostException("platform.invalid"),
+            javax.net.ssl.SSLHandshakeException("bad certificate"),
+            com.rapiddweller.datamimic.core.SessionExpiredException(),
+        )
+        val unknown = listOf(
+            java.net.http.HttpTimeoutException("request timed out"),
+            java.io.IOException("Connection reset"),
+            PlatformException(502, PlatformErrorCode.UNKNOWN, "Bad gateway"),
+            PlatformException(504, PlatformErrorCode.UNKNOWN, "Gateway timeout"),
+        )
+
+        notSent.forEach { assertEquals("$it", FailureReason.NOT_SENT, (submissionFailure(it) as CreationResult.Failed).reason) }
+        unknown.forEach { assertTrue("$it", submissionFailure(it) is CreationResult.SubmissionUnknown) }
+        assertEquals(FailureReason.ERROR, (submissionFailure(PlatformException(500, PlatformErrorCode.UNKNOWN, "Boom")) as CreationResult.Failed).reason)
+    }
+
+    @Test
+    fun `create refuses a preparation of another workspace session and sends nothing`() {
+        val other = WorkspaceSession("p1", folder, api, LocksApi(transport), http, sessions, "binding-1", scope, NoEditor)
+        val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
+        val preparation = runBlocking { service().prepare(request) }
+
+        val result = runBlocking { service(current = { other }).create(preparation) }
+
+        assertEquals(FailureReason.NOT_SENT, (result as CreationResult.Failed).reason)
+        assertTrue(platform.uploadTaskStarts.isEmpty())
+    }
+
+    @Test
+    fun `create without a workspace session fails with the text of the IDE and sends nothing`() {
+        val preparation = runBlocking { service().prepare(customers) }
+
+        val result = runBlocking { service(current = { error("Sign in first.") }).create(preparation) }
+
+        assertEquals(CreationResult.Failed(FailureReason.NOT_SENT, "Sign in first.", filesCanExist = false), result)
+        assertTrue(platform.templateCreates.isEmpty())
+    }
+
+    @Test
+    fun `a cancel before the request is sent sends nothing and reports no task`() {
+        val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
+        val service = service()
+        val preparation = runBlocking { service.prepare(request) }
+        var submitted: String? = null
+
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                launch {
+                    cancel()
+                    service.create(preparation) { submitted = it }
+                }.join()
+                throw CancellationException("rethrown by the test")
+            }
+        }
+
+        assertNull(submitted)
+        assertTrue(platform.uploadTaskStarts.isEmpty())
+    }
+
+    @Test
+    fun `a template request is prepared without a tree read, and an upload request with one`() {
+        val reads = platform.treeReads
+        runBlocking { service().prepare(customers) }
+        assertEquals(reads, platform.treeReads)
+
+        runBlocking { service().prepare(flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")) }
+        assertEquals(reads + 1, platform.treeReads)
     }
 
     @Test
@@ -462,7 +570,7 @@ class CreationTest {
 
         val result = runBlocking { platformStep(request, deadlineMs = 200) }
 
-        assertEquals(PlatformResult.StillRunning("t1"), result)
+        assertEquals(CreationResult.StillRunning("t1"), result)
         assertTrue(platform.uploadPolls.getValue("t1") > 1)
         assertFalse(Files.exists(folder.root.resolve("data/orders.xml")))
     }
@@ -474,7 +582,7 @@ class CreationTest {
 
         val result = runBlocking { platformStep(request) }
 
-        assertEquals(PlatformResult.Created(listOf("data/orders.xml")), result)
+        assertEquals(CreationResult.Created(listOf("data/orders.xml")), result)
     }
 
     @Test
@@ -484,20 +592,21 @@ class CreationTest {
 
         val result = runBlocking { platformStep(request) }
 
-        assertEquals(PlatformResult.StillRunning("t1"), result)
+        assertEquals(CreationResult.StillRunning("t1"), result)
     }
 
     @Test
-    fun `a cancel while the upload task runs propagates and stops the polling`() {
+    fun `a cancel while the upload task runs propagates, stops the polling and keeps the task ID`() {
         platform.uploadTaskPolls = Int.MAX_VALUE
         val request = flow(source("orders.json"), "Model from JSON").toRequest("data", "orders")
-        var returned: PlatformResult? = null
+        var returned: CreationResult? = null
+        var submitted: String? = null
         var cancelled: CancellationException? = null
 
         runBlocking {
             val job = launch {
                 try {
-                    returned = platformStep(request, deadlineMs = 60_000)
+                    returned = platformStep(request, deadlineMs = 60_000) { submitted = it }
                 } catch (e: CancellationException) {
                     cancelled = e
                     throw e
@@ -511,6 +620,7 @@ class CreationTest {
 
         assertNull(returned)
         assertNotNull(cancelled)
+        assertEquals("t1", submitted)
         assertEquals(polls, platform.uploadPolls.getValue("t1"))
     }
 
@@ -596,7 +706,7 @@ class CreationTest {
         platform.files["d/other/keep.edi"] = "edi" to "etag-1"
         platform.files["d/tplx/keep.edi"] = "edi" to "etag-1"
 
-        assertEquals(listOf("d/app.xml", "d/tpl/old.edi"), runBlocking { existingTargets(request, api, session) }.sorted())
+        assertEquals(listOf("d/app.xml", "d/tpl/old.edi"), runBlocking { service().prepare(request).existing }.sorted())
     }
 
     @Test

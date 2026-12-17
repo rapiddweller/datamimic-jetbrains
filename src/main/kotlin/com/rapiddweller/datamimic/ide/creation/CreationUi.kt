@@ -17,9 +17,11 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.platform.ide.progress.ModalTaskOwner
 import com.intellij.platform.ide.progress.withModalProgress
+import com.rapiddweller.datamimic.core.creation.CreationPreparation
+import com.rapiddweller.datamimic.core.creation.CreationResult
+import com.rapiddweller.datamimic.core.creation.CreationService
+import com.rapiddweller.datamimic.core.creation.FailureReason
 import com.rapiddweller.datamimic.core.creation.street.CreatedFile
-import com.rapiddweller.datamimic.core.creation.street.pullCreated
-import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import com.rapiddweller.datamimic.ide.ActiveProject
 import com.rapiddweller.datamimic.ide.Cancellation
 import com.rapiddweller.datamimic.ide.NOTIFICATION_GROUP
@@ -54,12 +56,13 @@ internal fun targetDir(e: AnActionEvent): String? {
 internal suspend fun pullAndOpen(
     project: Project,
     owner: ModalTaskOwner,
+    creation: CreationService,
+    preparation: CreationPreparation,
     paths: List<String>,
-    session: WorkspaceSession,
     opens: (String) -> Boolean,
 ) {
     val created = try {
-        withModalProgress(owner, "Syncing ${paths.joinToString()}", Cancellation.cancellable()) { pullCreated(paths, session) }
+        withModalProgress(owner, "Syncing ${paths.joinToString()}", Cancellation.cancellable()) { creation.pullCreated(preparation, paths) }
     } catch (e: CancellationException) {
         // WHY: Cancel here stops only the wait. The file exists on the platform and the sync goes on.
         currentCoroutineContext().ensureActive()
@@ -79,6 +82,44 @@ private suspend fun openCreatedFile(project: Project, file: Path): Boolean {
     val virtualFile = withContext(Dispatchers.IO) { LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file) } ?: return false
     withContext(Dispatchers.EDT) { OpenFileDescriptor(project, virtualFile).navigate(true) }
     return true
+}
+
+/**
+ * UI thread. Tells the user about a [result] that is not [CreationResult.Created].
+ *
+ * @return the text for the creation dialog when the user can change the input and try again, else null.
+ */
+internal fun report(project: Project, title: String, failedTitle: String, targets: List<String>, result: CreationResult): String? {
+    val names = targets.joinToString(", ")
+    when (result) {
+        is CreationResult.Created -> Unit
+        is CreationResult.StillRunning ->
+            notify(project, "The platform is still working on $names (task ${result.taskId}). The files appear when it is done.")
+        is CreationResult.Failed -> when (result.reason) {
+            FailureReason.REFUSED -> return result.message
+            FailureReason.ALREADY_RUNNING -> Messages.showInfoMessage(
+                project,
+                "A run for this name is already in progress. Wait for it to finish, or choose another name.",
+                title,
+            )
+            else -> {
+                LOG.warn("$failedTitle: ${result.reason} ${result.message}")
+                val risk = if (result.filesCanExist) "\n\nThe platform can have written some of the files. Check the Project view." else ""
+                Messages.showErrorDialog(project, result.message + risk, failedTitle)
+            }
+        }
+        is CreationResult.SubmissionUnknown -> {
+            LOG.warn("$failedTitle: submission unknown: ${result.message}")
+            Messages.showWarningDialog(
+                project,
+                "The connection failed after the request was sent: ${result.message}\n\n" +
+                    "The platform can have received the request and can still create $names. " +
+                    "Check the Project view before you try again.",
+                failedTitle,
+            )
+        }
+    }
+    return null
 }
 
 internal fun notify(project: Project, text: String) {

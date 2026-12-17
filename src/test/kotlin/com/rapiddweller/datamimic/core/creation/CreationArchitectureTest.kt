@@ -9,7 +9,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 
-/** The dependency rules of ADR 0006. The rule that `core` never imports `com.intellij` is in `SessionTest`. */
+/**
+ * The dependency rules of ADR 0006. The rule that `core` never imports `com.intellij` is in `SessionTest`. The IDE
+ * reaches the platform only through `CreationService`.
+ */
 class CreationArchitectureTest {
     private val main = File("src/main/kotlin/com/rapiddweller/datamimic")
     private val street = main.resolve("core/creation/street")
@@ -44,6 +47,15 @@ class CreationArchitectureTest {
     fun `containers do no I-O`() {
         val forbidden = Regex("""\b(WorkspaceApi|WorkspaceSession|ProjectSync|PlatformHttp)\b|java\.io\.|java\.nio\.file|java\.net\.|import .*\.\*""")
         val offenders = sources(container).mapNotNull { file -> forbidden.find(file.readText())?.let { "${file.path}: ${it.value}" } }
+        assertEquals(emptyList<String>(), offenders)
+    }
+
+    @Test
+    fun `the IDE creates files only through the creation service`() {
+        val ide = main.resolve("ide/creation")
+        val forbidden = Regex("""\b(WorkspaceApi|UploadTaskApi|WorkspaceSession)\b|\b(platform|getInstance\(\))\.(workspace|uploads)\b""")
+        val offenders = sources(ide).mapNotNull { file -> forbidden.find(file.readText())?.let { "${file.path}: ${it.value}" } }
+        assertTrue(sources(ide).isNotEmpty())
         assertEquals(emptyList<String>(), offenders)
     }
 

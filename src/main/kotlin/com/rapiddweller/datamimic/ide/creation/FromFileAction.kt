@@ -17,15 +17,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.platform.ide.progress.ModalTaskOwner
 import com.intellij.platform.ide.progress.withModalProgress
-import com.rapiddweller.datamimic.core.PlatformErrorCode
-import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.creation.CreationFlow
-import com.rapiddweller.datamimic.core.creation.street.PlatformResult
-import com.rapiddweller.datamimic.core.creation.street.UploadFailedException
-import com.rapiddweller.datamimic.core.creation.street.createOnPlatform
-import com.rapiddweller.datamimic.core.creation.street.existingTargets
+import com.rapiddweller.datamimic.core.creation.CreationResult
 import com.rapiddweller.datamimic.core.creation.street.sourceProblem
-import com.rapiddweller.datamimic.core.creation.street.targetPaths
 import com.rapiddweller.datamimic.core.creation.street.withEmbeddedFiles
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.ide.ActiveProject
@@ -42,6 +36,7 @@ import kotlinx.coroutines.launch
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Makes DATAMIMIC files from a local file in the selected folder of the window's DATAMIMIC project. A selected source
@@ -82,7 +77,8 @@ abstract class FromFileAction(private val title: String, private val failed: Str
 
     /** UI thread. Asks for the flow, the fields and the name, asks before it replaces files, then runs it and opens the result. */
     private suspend fun generate(project: Project, identity: FolderIdentity, dir: String, source: Path) {
-        val platform = DatamimicPlatform.getInstance()
+        // WHY: the user can switch the project or sign out while a dialog is open, so each step asks for the session.
+        val creation = DatamimicPlatform.getInstance().creation { platformSession(project, identity) }
         val owner = ModalTaskOwner.project(project)
         val sourcePath = source.toString()
         sourceProblem(sourcePath)?.let { return Messages.showErrorDialog(project, it, title) }
@@ -107,12 +103,8 @@ abstract class FromFileAction(private val title: String, private val failed: Str
                 dialog = dialogOf(dialog, e.message)
                 continue
             }
-            val targets = request.targetPaths().joinToString(", ")
-            val existing = try {
-                val session = platformSession(project, identity)
-                withModalProgress(owner, "Checking existing files", Cancellation.cancellable()) {
-                    existingTargets(request, platform.workspace, session)
-                }
+            val preparation = try {
+                withModalProgress(owner, "Checking existing files", Cancellation.cancellable()) { creation.prepare(request) }
             } catch (e: CancellationException) {
                 // WHY: a cancel here changed nothing, so the user goes back to the dialog.
                 currentCoroutineContext().ensureActive()
@@ -121,50 +113,33 @@ abstract class FromFileAction(private val title: String, private val failed: Str
             } catch (e: Exception) {
                 return fail(project, failed, e)
             }
-            if (existing.isNotEmpty() && !confirmReplace(project, existing)) {
+            if (preparation.existing.isNotEmpty() && !confirmReplace(project, preparation.existing)) {
                 dialog = dialogOf(dialog, null)
                 continue
             }
-            // WHY: the user can switch the project or sign out while a dialog is open.
-            val session = try {
-                platformSession(project, identity)
-            } catch (e: IllegalStateException) {
-                return fail(project, failed, e)
-            }
+            val submitted = AtomicReference<String?>()
+            val finished = AtomicReference<CreationResult?>()
             val result = try {
                 withModalProgress(owner, "Waiting for the platform", Cancellation.cancellable()) {
-                    createOnPlatform(request, platform.workspace, platform.uploads, session)
+                    creation.create(preparation, submitted::set).also(finished::set)
                 }
             } catch (e: CancellationException) {
-                // WHY: Cancel stops only the wait. The platform task goes on, so the result is "still running".
                 currentCoroutineContext().ensureActive()
-                null
-            } catch (e: PlatformException) {
-                when {
-                    e.code == PlatformErrorCode.UPLOAD_GENERATE_ALREADY_RUNNING -> return Messages.showInfoMessage(
-                        project,
-                        "A run for this name is already in progress. Wait for it to finish, or choose another name.",
-                        title,
-                    )
-                    e.status in 400..499 -> {
-                        dialog = dialogOf(dialog, e.detail)
-                        continue
-                    }
-                    else -> return fail(project, failed, e)
+                // WHY: Cancel stops only the wait. A request in transit completes, and a cancelled progress drops its
+                // result, so the result is kept here. A sent request goes on as a platform task; an unsent one changed nothing.
+                val kept = finished.get() ?: submitted.get()?.let { CreationResult.StillRunning(it) }
+                if (kept == null) {
+                    dialog = dialogOf(dialog, null)
+                    continue
                 }
-            } catch (e: UploadFailedException) {
-                return fail(project, failed, e, "${e.message}\n\nThe platform can have written some of the files. Check the Project view.")
-            } catch (e: Exception) {
-                return fail(project, failed, e)
+                kept
             }
-            return when (result) {
-                is PlatformResult.Created -> {
-                    val model = request.targetPaths().first()
-                    pullAndOpen(project, owner, result.paths, session) { it == model }
-                }
-                is PlatformResult.StillRunning, null ->
-                    notify(project, "The platform is still working on $targets. The files appear when it is done.")
+            if (result is CreationResult.Created) {
+                val model = preparation.targets.first()
+                return pullAndOpen(project, owner, creation, preparation, result.paths) { it == model }
             }
+            val retry = report(project, title, failed, preparation.targets, result) ?: return
+            dialog = dialogOf(dialog, retry)
         }
     }
 

@@ -47,9 +47,10 @@ with a real user exist.
 - **Container** (`core/creation/container`): one file for each group of flows (`TemplateFlows`, `UploadFlows`). A flow
   is plain data. It has a label, a list of `Choice` values (fixed options, for example the generation mode), an initial
   name and a name rule, and it builds a `CreationRequest`. It does no I/O.
-- **Street** (`core/creation/street`): two steps. `createOnPlatform` runs a `CreationRequest` against the platform API.
-  `pullCreated` brings the created files into the local folder. The street chooses its action by the type of the
-  request (`FromTemplate`, `FromUpload`), never by a flow name.
+- **Street** (`core/creation/street` and `CreationService` in `core/creation`): `CreationService` is the only path to
+  the platform. `prepare` binds a `CreationRequest` to the workspace session and finds the files it can replace.
+  `create` runs the preparation against the platform API, and `pullCreated` brings the created files into the local
+  folder. The street chooses its action by the type of the request (`FromTemplate`, `FromUpload`), never by a flow name.
 - **Truck** (`ide/creation/truck`): the dialog. It shows any flow and names no flow.
 - **Composition roots**: `NewDatamimicFileAction` (template flows) and `GenerateModelFromFileAction` (upload flows) are
   the only classes that import the containers. They replace the registry of the web UI.
@@ -65,7 +66,7 @@ Dependency rules, enforced by one text-scan test in the style of `SessionTest`:
 Behavior:
 
 1. The file types come from `GET /workspace/templates`. The plugin keeps no list of types.
-2. `createOnPlatform` posts to `files/from-template` with `If-None-Match: *`. Then `pullCreated` calls `refreshTree()`
+2. `CreationService.create` posts to `files/from-template` with `If-None-Match: *`. Then `pullCreated` calls `refreshTree()`
    and `WorkspaceSession.syncNow()` and resolves the local path, and the action opens the file. The plugin never writes
    the file locally.
 3. The result reports two steps: "created on the platform" and "pulled to the local folder". If the pull fails or is
@@ -93,7 +94,7 @@ For #64 (model from a file):
 5. Before the upload, the action reads the tree fresh from the platform, not from the cache. If a target exists, the
    user must confirm the replacement, because the upload task overwrites files without a message. *Back* returns to
    the dialog with the same values.
-6. `createOnPlatform` starts the upload task and polls its status every 2 seconds, in modal progress with a cancel
+6. `CreationService.create` starts the upload task and polls its status every 2 seconds, in modal progress with a cancel
    button. After 5 minutes, or after 5 failed polls in a row, it returns "still running". A failed poll with a network
    error or HTTP 5xx is transient; a 4xx ends the wait. A cancel stops only the wait. In all three cases
    the user gets the notice that the platform still generates the files, because the platform task goes on.
@@ -123,6 +124,22 @@ Special cases and limits of #64, read from the platform code:
 - The limit is 100 MB for each file. The plugin checks it before the upload.
 - The platform reads at most 1000 CSV rows, and the first row is always the header.
 - The platform has no deadline for a task. The plugin does not use the cancel call of the platform.
+
+Update for #87 (WP6 of #81):
+
+1. `create` accepts only a `CreationPreparation`. It refuses a preparation from another workspace session, so the
+   replace confirmation applies to the request that the platform gets.
+2. `create` returns a `CreationResult`: `Created`, `StillRunning` with the task ID, `Failed` with a reason and the
+   partial-file risk, or `SubmissionUnknown`.
+3. `SubmissionUnknown` means that the connection failed after the request was sent: a request timeout, an I/O error
+   after the connection opened, or HTTP 502 to 504. The platform can have received the request. The platform has no
+   request ID to ask for it later.
+4. A request that did not reach the platform gives `Failed` with `NOT_SENT`: no connection, a connect timeout, an
+   unknown host, a failed TLS handshake, or an ended session.
+5. A cancel before the request is sent sends nothing, and the dialog shows again. A cancel after it gives the "still
+   running" notice with the task ID.
+6. The IDE actions get the service from `DatamimicPlatform.creation`. They do not refer to `WorkspaceApi` or
+   `UploadTaskApi`. `CreationArchitectureTest` enforces it.
 
 Alternatives not chosen:
 
