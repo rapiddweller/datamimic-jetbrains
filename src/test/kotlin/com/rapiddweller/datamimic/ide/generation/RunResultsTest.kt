@@ -15,6 +15,8 @@ import com.intellij.ui.components.JBTextArea
 import com.rapiddweller.datamimic.core.FakePlatform
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.SessionService
+import com.rapiddweller.datamimic.core.generation.ArtifactDownload
+import com.rapiddweller.datamimic.core.generation.ArtifactService
 import com.rapiddweller.datamimic.core.generation.GenerationApi
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
@@ -50,12 +52,10 @@ class RunResultsTest : BasePlatformTestCase() {
             sessions.login(platform.origin, "ada@example.com", "secret")
             val api = GenerationApi(PlatformHttp(client, sessions, "artifact-test"))
             val future = CompletableFuture.runAsync {
-                downloadAtomically(target, { true }, {
+                ArtifactService(api, "p1").download("generation-1", ArtifactDownload.One("result.bin"), target, null, { true }, {
                     protected.set(ApplicationManager.getApplication().isWriteAccessAllowed())
                     false
-                }) { output, keepGoing ->
-                    api.downloadArtifact("p1", "generation-1", "result.bin", output, keepGoing)
-                }
+                }, writeActionPublication)
             }
 
             PlatformTestUtil.waitWithEventsDispatching("artifact publication did not finish", future::isDone, 5)

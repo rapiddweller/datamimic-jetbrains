@@ -12,7 +12,8 @@ import java.io.File
 
 /**
  * Only [GenerationService] dispatches a platform task, and both entry points of the IDE go through it. The plugin is
- * one Gradle module, so `internal` alone does not stop the `ide` package; this test does.
+ * one Gradle module, so `internal` alone does not stop the `ide` package; this test does. The IDE also downloads
+ * artifacts only through [ArtifactService], which keeps the session fence in `core`.
  */
 class GenerationArchitectureTest {
     private val main = File("src/main/kotlin/com/rapiddweller/datamimic")
@@ -42,6 +43,15 @@ class GenerationArchitectureTest {
         val starters = sources(main).filter { file -> file.readLines().any { "startGeneration(" in it && "fun startGeneration(" !in it } }
         assertEquals(entryPoints.map { main.resolve(it).path }.sorted(), starters.map { it.path }.sorted())
         assertTrue(launcher.readText().contains("service.start("))
+    }
+
+    @Test
+    fun `the IDE downloads artifacts only through the artifact service`() {
+        val ide = main.resolve("ide")
+        val forbidden = Regex("""\b(PlatformSessionFence|downloadAtomically|requireInside|downloadArtifacts?)\b""")
+        val offenders = sources(ide).mapNotNull { file -> forbidden.find(file.readText())?.let { "${file.path}: ${it.value}" } }
+        assertTrue(sources(ide).isNotEmpty())
+        assertEquals(emptyList<String>(), offenders)
     }
 
     private fun sources(dir: File): List<File> =

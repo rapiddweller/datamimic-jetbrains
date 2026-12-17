@@ -103,6 +103,7 @@ flowchart TB
     SY["ProjectSync and ProjectFolder: three-way sync"]
     GEN[GenerationApi]
     GR["GenerationRun: status, logs, previews, artifacts"]
+    AR["ArtifactService: list, download, operate"]
     BR["LspBridge: TCP to WebSocket"]
   end
   TW --> GL
@@ -113,6 +114,7 @@ flowchart TB
   ide --> core
   GL --> GEN
   GEN --> GR
+  GR --> AR
   HTTP --> P[("DATAMIMIC Platform")]
   WS --> P
   SY --> D[("Local project folders")]

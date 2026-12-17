@@ -2,13 +2,12 @@
 // Copyright (c) 2026 Rapiddweller Asia Co., Ltd.
 // SPDX-License-Identifier: MIT
 
-package com.rapiddweller.datamimic.ide.generation
+package com.rapiddweller.datamimic.core.generation
 
 import com.rapiddweller.datamimic.core.FakePlatform
 import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.SessionService
-import com.rapiddweller.datamimic.core.generation.GenerationApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.SerializationException
 import org.junit.After
@@ -391,6 +390,60 @@ class ArtifactDownloadTest {
         future.get(5, TimeUnit.SECONDS)
 
         assertArrayEquals(first + rest, Files.readAllBytes(target))
+        assertNoDownloadTemps(target)
+    }
+
+    @Test
+    fun `the service lists, downloads one artifact and all artifacts, and publishes through the given step`() {
+        val service = ArtifactService(api, "p1")
+        platform.generationArtifactMetadata = pathMetadata("xml/order.xml")
+        platform.artifactPayload = byteArrayOf(1, 2, 3)
+        platform.artifactZipPayload = byteArrayOf(80, 75)
+        val folder = temp.newFolder("chosen").toPath()
+        val publications = mutableListOf<String>()
+
+        assertEquals(listOf("xml/order.xml"), service.list("generation-1").map { it.path })
+        val one = artifactTarget(folder, "xml/order.xml")
+        service.download("generation-1", ArtifactDownload.One("xml/order.xml"), one, folder, { true }, { false }) {
+            publications += "one"
+            it()
+        }
+        val zip = folder.resolve("all.zip")
+        service.download("generation-1", ArtifactDownload.All, zip, null, { true }, { false }) {
+            publications += "all"
+            it()
+        }
+
+        assertArrayEquals(byteArrayOf(1, 2, 3), Files.readAllBytes(one))
+        assertArrayEquals(byteArrayOf(80, 75), Files.readAllBytes(zip))
+        assertEquals(listOf("one", "all"), publications)
+        assertEquals(
+            listOf(
+                "/api/v2/projects/p1/tasks/generation-1/artifacts/xml/order.xml/download",
+                "/api/v2/projects/p1/tasks/generation-1/artifacts/download",
+            ),
+            platform.artifactDownloadPaths,
+        )
+    }
+
+    @Test
+    fun `the service never publishes a download of an old session`() {
+        val target = target("result.bin", byteArrayOf(7, 7))
+        platform.artifactPayload = byteArrayOf(1, 2)
+        var published = false
+
+        assertThrows(CancellationException::class.java) {
+            ArtifactService(api, "p1").download("generation-1", ArtifactDownload.One("result.bin"), target, null, { true }, { false }) { publish ->
+                // The user signs in again after the bytes arrived and before the publication.
+                platform.sessionId = "replacement"
+                sessions.login(platform.origin, "ada@example.com", "secret")
+                publish()
+                published = true
+            }
+        }
+
+        assertFalse(published)
+        assertArrayEquals(byteArrayOf(7, 7), Files.readAllBytes(target))
         assertNoDownloadTemps(target)
     }
 

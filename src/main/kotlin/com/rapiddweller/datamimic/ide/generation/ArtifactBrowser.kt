@@ -6,7 +6,6 @@ package com.rapiddweller.datamimic.ide.generation
 
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
-import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.fileChooser.FileChooser
@@ -20,9 +19,12 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.components.JBScrollPane
 import com.rapiddweller.datamimic.core.DOWNLOAD_TIMEOUT
-import com.rapiddweller.datamimic.core.PlatformSessionFence
+import com.rapiddweller.datamimic.core.generation.ArtifactDownload
+import com.rapiddweller.datamimic.core.generation.ArtifactService
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.generation.OperateFormat
+import com.rapiddweller.datamimic.core.generation.TaskArtifact
+import com.rapiddweller.datamimic.core.generation.artifactSaveTarget
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
 import com.rapiddweller.datamimic.ide.activeProject
 import com.rapiddweller.datamimic.ide.toNioPathOrNull
@@ -43,10 +45,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.awt.BorderLayout
 import java.awt.FlowLayout
-import java.io.IOException
-import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import javax.swing.JButton
 import javax.swing.JList
 import javax.swing.JLabel
@@ -61,7 +60,8 @@ internal class ArtifactBrowser(
     private val current: () -> Boolean,
 ) : JPanel(BorderLayout()), Disposable {
     private val scope = CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext.job))
-    private val artifacts = DefaultListModel<com.rapiddweller.datamimic.core.generation.TaskArtifact>()
+    private val service = run.artifacts
+    private val artifacts = DefaultListModel<TaskArtifact>()
     private val list = JList(artifacts)
     private val state = JLabel("Open this tab to load artifacts.")
     private val retry = JButton("Retry")
@@ -92,12 +92,12 @@ internal class ArtifactBrowser(
             list.selectedValue?.path?.let { path ->
                 // WHY: a flat artifact keeps the save dialog, where the user can rename the file. A nested one needs a folder.
                 val choice = if ('/' in path) chooseFolderTarget(path) else chooseFileTarget(path)?.let { SaveChoice(it, null) }
-                choice?.let { transferTo(it, path) { output, keepGoing -> run.downloadArtifact(path, output, keepGoing) } }
+                choice?.let { transferTo(it, path, ArtifactDownload.One(path)) }
             }
         }
         downloadAll.addActionListener {
             val name = "${run.taskId}_artifacts.zip"
-            chooseFileTarget(name)?.let { transferTo(SaveChoice(it, null), name) { output, keepGoing -> run.downloadArtifacts(output, keepGoing) } }
+            chooseFileTarget(name)?.let { transferTo(SaveChoice(it, null), name, ArtifactDownload.All) }
         }
         operate.addActionListener { list.selectedValue?.let { openOperateDialog(it.path) } }
         list.addListSelectionListener { if (!it.valueIsAdjusting) updateActions() }
@@ -114,7 +114,7 @@ internal class ArtifactBrowser(
             return
         }
         OperateCurlDialog(project, artifactPath, format, run.taskId, identity) { task, body ->
-            DatamimicPlatform.getInstance().generation.boundTo(identity.origin).operate(identity.projectId, task, body)
+            ArtifactService(DatamimicPlatform.getInstance().generation.boundTo(identity.origin), identity.projectId).operate(task, body)
         }.show()
     }
 
@@ -126,7 +126,7 @@ internal class ArtifactBrowser(
         updateActions()
         scope.launch {
             try {
-                val found = withContext(Dispatchers.IO) { run.artifacts() }
+                val found = withContext(Dispatchers.IO) { service.list(run.taskId) }
                 withContext(Dispatchers.EDT) {
                     if (!current() || metadataRequest != request) return@withContext
                     artifacts.removeAllElements()
@@ -188,7 +188,7 @@ internal class ArtifactBrowser(
             ?.takeIf { current() }
     }
 
-    private fun transferTo(choice: SaveChoice, name: String, downloadAction: (java.io.OutputStream, () -> Boolean) -> PlatformSessionFence) {
+    private fun transferTo(choice: SaveChoice, name: String, what: ArtifactDownload) {
         val target = choice.target
         downloading = true
         state.text = "Downloading $name…"
@@ -198,12 +198,14 @@ internal class ArtifactBrowser(
                 val result = withTimeout(DOWNLOAD_TIMEOUT.toMillis()) {
                     val timeoutJob = currentCoroutineContext().job
                     runInterruptible(Dispatchers.IO) {
-                        downloadAtomically(
+                        service.download(
+                            run.taskId,
+                            what,
                             target,
+                            choice.confinedTo,
                             { timeoutJob.isActive && !disposed && scope.isActive && !project.isDisposed && current() },
                             ::hasUnsavedEdits,
-                            choice.confinedTo,
-                            downloadAction,
+                            writeActionPublication,
                         )
                         if (FileTypeManager.getInstance().getFileTypeByFileName(target.fileName.toString()).isBinary) {
                             null
@@ -259,42 +261,5 @@ internal class ArtifactBrowser(
     }
 }
 
-/**
- * Publishes only a complete download; every earlier failure leaves an existing destination untouched. A nested artifact
- * can need subfolders. This function creates them, and removes the ones it created when the download fails.
- * With [confinedTo] it refuses a destination that resolves outside that folder, also through a symbolic link made after the user chose.
- */
-internal fun downloadAtomically(
-    target: Path,
-    keepGoing: () -> Boolean,
-    hasUnsavedEdits: (Path) -> Boolean,
-    confinedTo: Path? = null,
-    download: (java.io.OutputStream, () -> Boolean) -> PlatformSessionFence,
-) {
-    val destination = target.toAbsolutePath()
-    val parent = checkNotNull(destination.parent)
-    confinedTo?.let { requireInside(it, parent) }
-    val created = generateSequence(parent) { it.parent }.takeWhile { !Files.exists(it) }.toList()
-    val temp = Files.createTempFile(Files.createDirectories(parent), ".datamimic-", ".tmp")
-    var published = false
-    try {
-        val fence = Files.newOutputStream(temp).use { output -> download(output, keepGoing) }
-        if (!keepGoing()) throw CancellationException("Artifact download cancelled.")
-        val publish: () -> Unit = {
-            if (!keepGoing()) throw CancellationException("Artifact download cancelled.")
-            if (hasUnsavedEdits(destination)) throw IOException("The destination has unsaved IDE edits.")
-            if (!keepGoing()) throw CancellationException("Artifact download cancelled.")
-            Files.move(temp, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        }
-        if (ApplicationManager.getApplication() == null) {
-            fence.publish(publish)
-        } else {
-            WriteAction.runAndWait<Exception> { fence.publish(publish) }
-        }
-        published = true
-    } finally {
-        Files.deleteIfExists(temp)
-        // The nearest folder is first, so a folder is empty when the function reaches it. A folder with content stays.
-        if (!published) created.forEach { runCatching { Files.deleteIfExists(it) } }
-    }
-}
+/** Runs the publication step of a download in an IDE write action, so no editor can change the file meanwhile. */
+internal val writeActionPublication: (() -> Unit) -> Unit = { publish -> WriteAction.runAndWait<Exception> { publish() } }

@@ -2,9 +2,8 @@
 // Copyright (c) 2026 Rapiddweller Asia Co., Ltd.
 // SPDX-License-Identifier: MIT
 
-package com.rapiddweller.datamimic.ide.generation
+package com.rapiddweller.datamimic.core.generation
 
-import com.rapiddweller.datamimic.core.generation.isValidArtifactPath
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption

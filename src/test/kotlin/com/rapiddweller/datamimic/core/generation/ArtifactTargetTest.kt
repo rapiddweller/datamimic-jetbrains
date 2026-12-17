@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Rapiddweller Asia Co., Ltd.
 // SPDX-License-Identifier: MIT
 
-package com.rapiddweller.datamimic.ide.generation
+package com.rapiddweller.datamimic.core.generation
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
