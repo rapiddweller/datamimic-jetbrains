@@ -32,35 +32,37 @@ flowchart LR
 - **Local authentication.** Any local process can connect to a loopback port, while the upstream connection carries
   the user's session. A client is connected only if its first message is `initialize` with a random secret in its
   initialization options. The descriptor adds the secret; the bridge removes it before forwarding.
-- **Start.** When a project folder window opens and the user is signed in to its platform, the plugin reads
-  `/lsp/init`. The response goes to the server unchanged as initialization options, and its `root_uri` becomes the
-  root. `403 LSP_DISABLED` shows a notice with *Try Again* (for turning it on while the window is open) and starts
-  nothing.
+- **Start.** When the project of a folder window is active in the project lifecycle, the plugin reads `/lsp/init`. The
+  project is active only after the sign-in to its platform. The response goes to the server unchanged as
+  initialization options, and its `root_uri` becomes the root. `403 LSP_DISABLED` shows a notice with *Turn On for
+  This Project* and *Check Again*, and starts nothing.
 - **Documents.** `getFileUri` and `findFileByUri` translate between the synced local files and the canonical
   `datamimic://` URIs: UTF-8 percent-encoding like Python's `quote(safe="-._~")`, upper-case hex. Non-canonical URIs
   are rejected.
 - **Refusals.** The platform refuses before accepting, which reaches the client as HTTP 403 on the handshake
-  (uvicorn), not as a close code; a close with 1008 can still come mid-session. Both stop the server with a notice
-  and *Try Again*, so the IDE does not keep reconnecting on its own. A 401 ends the session as everywhere else.
-  Signing out, a closed window and plugin unload stop the server too.
+  (uvicorn), not as a close code; a close with 1008 can still come mid-session. Both stop the server and show
+  *refused* in the widget, so the IDE does not keep reconnecting on its own. A 401 ends the session as everywhere
+  else. An inactive project (sign-out, expired session, closed project), a closed window and plugin unload stop the
+  server too.
 - **Lost connection.** Any other end of the connection (a network change, sleep, a restarting platform) shows
   *reconnecting* in the widget. The plugin then runs the normal start again after 2, 5, 15 and then every 60 seconds,
-  until the connection opens. A refusal, a 4xx answer to the start request, signing out, *Check Again* and turning the
-  server on or off stop the retries. A connection that opens while a retry waits cancels that retry.
-- **Status and switch.** A status bar widget shows the server's state (signed out, starting, off, ready, connected,
-  reconnecting, error) with the reason as tooltip. From it, the server can be turned on or off for the project through the platform's
-  project API (`PUT /api/v2/projects/<id>` with `config.lsp.enabled`, merged like the platform UI and VS Code do).
-  Turning it on waits up to 45 seconds, because each platform process caches "off" for 30 seconds.
+  until the connection opens. A network error at the first start also retries. A refusal, a 4xx answer to the start
+  request, signing out, *Check Again* and turning the server on or off stop the retries. A connection that opens while
+  a retry waits cancels that retry.
+- **Status and switch.** A status bar widget shows the server's state (not connected, starting, off, ready, connected,
+  reconnecting, refused) with the reason as tooltip. From it, the server can be turned on or off for the project
+  through the platform's project API (`PUT /api/v2/projects/<id>` with `config.lsp.enabled`, merged like the platform
+  UI and VS Code do). Turning it on waits up to 45 seconds, because each platform process caches "off" for 30 seconds.
+  When the platform does not change the setting, the state stays and an error notification shows.
 - **Update for #87 (WP6 of #81).** `LanguageService` in `core/lsp` owns the connection, the retries and the setting
   change. It has no JetBrains dependency. It follows the state of the project in `ProjectLifecycle`: it connects when
   the project is active and disconnects in every other state. The IDE class `HostedLanguageServer` keeps only the LSP
   descriptor, the status widget adapter and the URI mapping. It does not follow the sign-in state.
-- **States.** The widget shows `LanguageState`: not connected, off, starting, ready, connected, reconnecting and
-  refused. A folder of another platform shows *not connected* with the reason. A 403 or 404 answer to the start
-  request shows *refused*. A failed setting change keeps the state and shows an error notification. A network error
-  at the first start now also retries, as after a lost connection.
-- **Visible failures.** Every reason the server does not start or ends shows in the widget, and is written to the IDE
-  log (`HostedLanguageServer`, including the bridge's handshake status); nothing is swallowed.
+- **States.** The widget shows `LanguageState`. A folder of another platform shows *not connected* with the reason.
+  A 403 or 404 answer to the start request shows *refused*.
+- **Visible failures.** Every reason the server does not start or ends shows in the widget, and a failed setting
+  change shows in a notification. Each one is written to the IDE log (`HostedLanguageServer`, including the bridge's
+  handshake status); nothing is swallowed.
 - **Optional.** Everything that touches the LSP API lives in `datamimic-lsp.xml`, loaded only when the IDE has
   `com.intellij.modules.lsp`. Without it the rest of the plugin works unchanged.
 

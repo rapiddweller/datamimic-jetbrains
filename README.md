@@ -112,6 +112,7 @@ flowchart TB
   RC --> GL
   AP --> PL
   PL --> WS
+  CR --> WS
   PL --> MCP
   ide --> core
   GL --> GEN

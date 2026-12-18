@@ -96,8 +96,9 @@ For #64 (model from a file):
    the dialog with the same values.
 6. `CreationService.create` starts the upload task and polls its status every 2 seconds, in modal progress with a cancel
    button. After 5 minutes, or after 5 failed polls in a row, it returns "still running". A failed poll with a network
-   error or HTTP 5xx is transient; a 4xx ends the wait. A cancel stops only the wait. In all three cases
-   the user gets the notice that the platform still generates the files, because the platform task goes on.
+   error or HTTP 5xx is transient; a 4xx ends the wait. A cancel stops only the wait. After the deadline, the failed
+   polls, or a cancel after the upload request was sent, the user gets the notice that the platform still generates
+   the files, because the platform task goes on. A cancel before the request is sent shows the dialog again.
 7. On success, the action pulls the files and opens the model file. The model file is the first target of the request.
 8. Errors: HTTP 409 `UPLOAD_GENERATE_ALREADY_RUNNING` shows a message and starts no second task. Another 4xx returns to
    the dialog with the platform text. A failed task shows the platform text and says that some files can exist.
