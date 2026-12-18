@@ -26,7 +26,7 @@ internal fun artifactTarget(folder: Path, artifactPath: String): Path {
 }
 
 /** Like [artifactTarget], but null when the file exists and [confirmReplace] answers no. */
-internal fun artifactSaveTarget(folder: Path, artifactPath: String, confirmReplace: (Path) -> Boolean): Path? {
+fun artifactSaveTarget(folder: Path, artifactPath: String, confirmReplace: (Path) -> Boolean): Path? {
     val target = artifactTarget(folder, artifactPath)
     return target.takeIf { !Files.exists(it, LinkOption.NOFOLLOW_LINKS) || confirmReplace(it) }
 }

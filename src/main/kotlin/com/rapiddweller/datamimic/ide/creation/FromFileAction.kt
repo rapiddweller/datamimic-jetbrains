@@ -20,7 +20,7 @@ import com.intellij.platform.ide.progress.withModalProgress
 import com.rapiddweller.datamimic.core.creation.CreationFlow
 import com.rapiddweller.datamimic.core.creation.CreationResult
 import com.rapiddweller.datamimic.core.creation.street.sourceProblem
-import com.rapiddweller.datamimic.core.creation.street.withEmbeddedFiles
+import com.rapiddweller.datamimic.core.creation.withEmbeddedFiles
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.ide.ActiveProject
 import com.rapiddweller.datamimic.ide.Cancellation

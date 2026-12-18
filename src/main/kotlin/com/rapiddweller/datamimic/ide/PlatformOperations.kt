@@ -9,6 +9,7 @@ import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
@@ -17,8 +18,7 @@ import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.rapiddweller.datamimic.core.PlatformProject
 import com.rapiddweller.datamimic.core.generation.TaskType
-import com.rapiddweller.datamimic.ide.generation.RunResults
-import com.rapiddweller.datamimic.ide.generation.startGeneration
+import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +27,18 @@ import kotlinx.coroutines.withContext
 import javax.swing.Icon
 
 internal const val NOTIFICATION_GROUP = "DATAMIMIC"
+
+/**
+ * Starts a generation from the Projects tool window and shows its run. `ide.generation` implements it and `plugin.xml`
+ * registers it, so this package does not depend on `ide.generation` (ADR 0007).
+ */
+interface ToolWindowGeneration {
+    fun start(project: Project, identity: FolderIdentity, taskType: TaskType, scope: CoroutineScope)
+
+    companion object {
+        fun getInstance(): ToolWindowGeneration = ApplicationManager.getApplication().getService(ToolWindowGeneration::class.java)
+    }
+}
 
 /** Everything the user can do with a project row; [project] and [active] are null on the Welcome screen. */
 internal class PlatformOperations(
@@ -69,16 +81,7 @@ internal class PlatformOperations(
     private fun runGeneration(taskType: TaskType) {
         val project = project ?: return
         val identity = active?.identity ?: return
-        startGeneration(
-            project = project,
-            identity = identity,
-            taskType = taskType,
-            scope = scope,
-            acceptRun = { run ->
-                RunResults.show(project, identity, run, scope)
-                true
-            },
-        )
+        ToolWindowGeneration.getInstance().start(project, identity, taskType, scope)
     }
 
     private fun perform(title: String, block: suspend CoroutineScope.() -> Unit) {

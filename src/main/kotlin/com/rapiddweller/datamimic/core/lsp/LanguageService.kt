@@ -126,14 +126,14 @@ class LanguageService(
     }
 
     /** The project is active: reads the startup data and opens the bridge. */
-    suspend fun connect() {
+    private suspend fun connect() {
         active = true
         reconnector.stop()
         mutex.withLock { if (active) startLocked() }
     }
 
     /** The project is not active: closes the bridge and stops the retries. */
-    suspend fun disconnect(detail: String? = null): Unit = withContext(NonCancellable) {
+    private suspend fun disconnect(detail: String? = null): Unit = withContext(NonCancellable) {
         active = false
         reconnector.stop()
         mutex.withLock {

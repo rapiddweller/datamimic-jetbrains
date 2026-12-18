@@ -147,7 +147,8 @@ internal class PlatformSessionFence(private val sessions: SessionService, privat
     }
 }
 
-internal val DOWNLOAD_TIMEOUT: Duration = Duration.ofMinutes(10)
+/** The longest time for one artifact download. The artifact browser uses the same limit for its whole download. */
+val DOWNLOAD_TIMEOUT: Duration = Duration.ofMinutes(10)
 
 // WHY: an upload task can take 100 MB, and 60 s is too short on a slow link. File saves (PUT) keep their own timeout.
 private val UPLOAD_TIMEOUT: Duration = Duration.ofMinutes(5)

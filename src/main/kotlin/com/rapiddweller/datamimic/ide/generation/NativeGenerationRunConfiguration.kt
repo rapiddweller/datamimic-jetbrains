@@ -21,6 +21,7 @@ import com.intellij.execution.process.NopProcessHandler
 import com.intellij.execution.runners.ExecutionEnvironment
 import com.intellij.execution.runners.ProgramRunner
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.startup.ProjectActivity
 import com.intellij.openapi.util.NotNullLazyValue
 import com.intellij.openapi.options.SettingsEditor
 import com.intellij.ui.components.JBLabel
@@ -237,6 +238,14 @@ internal class ServerGenerationProcessHandler(
                 stopFailed(e)
             }
         }
+    }
+}
+
+/** Gives a DATAMIMIC project folder its run configuration when the window opens. */
+class NativeRunConfigurationStartup : ProjectActivity {
+    override suspend fun execute(project: Project) {
+        val identity = project.activeProject().identity ?: return
+        ensureNativeRunConfiguration(project, identity)
     }
 }
 

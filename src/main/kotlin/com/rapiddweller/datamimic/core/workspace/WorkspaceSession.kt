@@ -116,7 +116,7 @@ class WorkspaceSession(
     private val cachedTree: WorkspaceTree? get() = trees.current
 
     @Volatile
-    var streamState: StreamState = StreamState.IDLE
+    internal var streamState: StreamState = StreamState.IDLE
         private set
 
     private val shown = ConcurrentHashMap.newKeySet<String>()
@@ -315,7 +315,7 @@ class WorkspaceSession(
     }
 
     /** The platform has a newer version than the local file, which the sync leaves alone while the editor has unsaved edits. */
-    fun hasPlatformUpdate(path: String): Boolean {
+    internal fun hasPlatformUpdate(path: String): Boolean {
         val latest = cachedTree?.entry(path)?.etag ?: return false
         // WHY: while an upload's own version is still being adopted, the tree already shows it; that is not someone else's change.
         return latest != bases.get(path)?.etag && !saver.needsLease(path)

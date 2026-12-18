@@ -10,7 +10,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * The dependency rules of ADR 0006. The rule that `core` never imports `com.intellij` is in `SessionTest`. The IDE
+ * The dependency rules of ADR 0006. The rule that `core` never imports `com.intellij` is in `ModuleBoundaryTest`. The IDE
  * reaches the platform only through `CreationService`.
  */
 class CreationArchitectureTest {

@@ -102,7 +102,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
 
     val account = AccountApi(transport)
     val projects = ProjectsApi(transport)
-    val workspace = WorkspaceApi(transport)
+    private val workspace = WorkspaceApi(transport)
     private val uploads = UploadTaskApi(transport)
     val generation = GenerationApi(transport)
     private val lsp = LspApi(transport)

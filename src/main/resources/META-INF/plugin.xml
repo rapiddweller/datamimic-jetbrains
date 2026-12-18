@@ -42,6 +42,9 @@
                              instance="com.rapiddweller.datamimic.ide.AiAssistantSettingsConfigurable"/>
         <notificationGroup id="DATAMIMIC" displayType="BALLOON"/>
         <postStartupActivity implementation="com.rapiddweller.datamimic.ide.ActiveProjectStartup"/>
+        <postStartupActivity implementation="com.rapiddweller.datamimic.ide.generation.NativeRunConfigurationStartup"/>
+        <applicationService serviceInterface="com.rapiddweller.datamimic.ide.ToolWindowGeneration"
+                            serviceImplementation="com.rapiddweller.datamimic.ide.generation.ToolWindowGenerationStarter"/>
     </extensions>
 
     <actions>

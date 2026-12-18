@@ -187,7 +187,7 @@ class GenerationService(
  * The text that tells the user about [error]. A network error has no useful message of its own, for example a
  * `ConnectException` when the computer is offline.
  */
-internal fun generationErrorText(error: Throwable): String = when (error) {
+fun generationErrorText(error: Throwable): String = when (error) {
     is SocketException, is UnknownHostException, is SocketTimeoutException, is HttpTimeoutException ->
         "The platform cannot be reached. Check the network connection, then try again."
     else -> error.message ?: error.javaClass.simpleName
