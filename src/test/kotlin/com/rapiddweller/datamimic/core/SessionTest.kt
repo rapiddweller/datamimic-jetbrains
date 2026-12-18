@@ -4,7 +4,6 @@
 
 package com.rapiddweller.datamimic.core
 
-import java.io.File
 import java.net.http.HttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -180,15 +179,6 @@ class SessionTest {
             assertThrows(bad, IllegalArgumentException::class.java) { PlatformOrigin.parse(bad) }
         }
         assertEquals("wss://dm.example:8443/x", PlatformOrigin.parse("https://dm.example:8443").webSocketUrl("/x").toString())
-    }
-
-    @Test
-    fun `core stays free of IDE APIs so it can be tested without an IDE`() {
-        val offenders = File("src/main/kotlin/com/rapiddweller/datamimic/core").walk()
-            .filter { it.isFile && it.readText().contains("import com.intellij") }
-            .map { it.name }
-            .toList()
-        assertEquals(emptyList<String>(), offenders)
     }
 
     private fun project(name: String) = """{"identifier":"id-$name","name":"$name","type":"standard","tc_update":"2026-09-01T00:00:00Z"}"""

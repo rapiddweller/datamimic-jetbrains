@@ -15,5 +15,5 @@ import java.time.ZoneOffset
  *
  * @throws java.time.format.DateTimeParseException when [value] is not a time.
  */
-internal fun parsePlatformInstant(value: String): Instant =
+fun parsePlatformInstant(value: String): Instant =
     runCatching { OffsetDateTime.parse(value).toInstant() }.getOrElse { LocalDateTime.parse(value).toInstant(ZoneOffset.UTC) }
