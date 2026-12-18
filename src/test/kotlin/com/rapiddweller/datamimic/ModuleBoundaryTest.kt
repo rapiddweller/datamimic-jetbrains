@@ -58,6 +58,12 @@ class ModuleBoundaryTest {
         assertEquals(listOf("core/Bad.kt: com.intellij"), jetBrainsInCore(bad))
         assertEquals(listOf("core/generation/Bad.kt -> core.workspace.Store"), internalUses(bad))
         assertEquals(listOf(listOf("core.creation", "core.generation")), cycles(graph(bad)))
+        val packageCycle = listOf(
+            source("ide/Root.kt", "package $BASE.ide\nimport $BASE.ide.editing.Editors\n"),
+            source("ide/editing/Editors.kt", "package $BASE.ide.editing\nimport $BASE.ide.Root\nclass Editors\n"),
+        )
+        assertEquals(emptyList<List<String>>(), cycles(graph(packageCycle)))
+        assertEquals(listOf(listOf("$BASE.ide", "$BASE.ide.editing")), cycles(graph(packageCycle, byPackage = true)))
         assertTrue("core.generation -> core.creation" in forbiddenEdges(graph(bad)))
         assertEquals(listOf("ide/Bad.kt:2: WorkspaceApi", "ide/Bad.kt:3: .dispatch("), ideOffenders(bad))
         assertEquals(listOf("core/project/Bad.kt:2: .saver", "ide/Bad.kt:3: .locks"), workspacePartUses(bad))
@@ -81,6 +87,11 @@ class ModuleBoundaryTest {
     @Test
     fun `the module dependency graph has no cycles`() {
         assertEquals(emptyList<List<String>>(), cycles(graph(sources())))
+    }
+
+    @Test
+    fun `the package dependency graph has no cycles`() {
+        assertEquals(emptyList<List<String>>(), cycles(graph(sources(), byPackage = true)))
     }
 
     @Test
@@ -128,10 +139,12 @@ class ModuleBoundaryTest {
         return null
     }
 
-    private fun graph(sources: List<Source>): Map<String, Set<String>> {
+    /** The dependencies between modules, or between packages when [byPackage] is true. */
+    private fun graph(sources: List<Source>, byPackage: Boolean = false): Map<String, Set<String>> {
         val packages = sources.map { it.pkg }.toSet()
-        return sources.groupBy { it.module }.mapValues { (module, files) ->
-            files.flatMap { references(it) }.mapNotNull { owner(it, packages) }.map(::moduleOf).filter { it != module }.toSortedSet()
+        val nodeOf: (String) -> String = if (byPackage) { pkg -> pkg } else ::moduleOf
+        return sources.groupBy { nodeOf(it.pkg) }.mapValues { (from, files) ->
+            files.flatMap { references(it) }.mapNotNull { owner(it, packages) }.map(nodeOf).filter { it != from }.toSortedSet()
         }
     }
 

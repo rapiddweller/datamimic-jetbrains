@@ -4,8 +4,6 @@
 
 package com.rapiddweller.datamimic.core.creation.street
 
-import com.rapiddweller.datamimic.core.creation.Field
-import com.rapiddweller.datamimic.core.creation.FileInput
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
@@ -42,11 +40,5 @@ fun embeddedProblem(path: String): String? {
     }
 }
 
-/** The content of the local file [path] as Base64, for a [com.rapiddweller.datamimic.core.creation.FileInput]. */
+/** The content of the local file [path] as Base64, for a file field of the dialog. */
 fun embeddedContent(path: String): String = Base64.getEncoder().encodeToString(Files.readAllBytes(Path.of(path)))
-
-/** [values] with the Base64 content of each [FileInput] file, for the flow. @throws java.io.IOException when a file cannot be read. */
-fun withEmbeddedFiles(fields: List<Field>, values: Map<String, String>): Map<String, String> =
-    values + fields.filterIsInstance<FileInput>().mapNotNull { field ->
-        values[field.id]?.trim()?.takeIf { it.isNotEmpty() }?.let { field.id to embeddedContent(it) }
-    }

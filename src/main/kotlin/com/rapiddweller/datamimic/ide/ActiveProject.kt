@@ -13,6 +13,7 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.components.serviceIfCreated
+import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectCloseListener
 import com.intellij.openapi.startup.ProjectActivity
@@ -20,6 +21,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.platform.ide.progress.runWithModalProgressBlocking
+import com.intellij.ui.EditorNotifications
 import com.intellij.util.EnvironmentUtil
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.mcp.AiAssistantAgent
@@ -36,8 +38,6 @@ import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import com.rapiddweller.datamimic.core.workspace.WorkspaceUpdate
-import com.rapiddweller.datamimic.ide.editing.PlatformEditors
-import com.rapiddweller.datamimic.ide.generation.ensureNativeRunConfiguration
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -117,7 +117,7 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
                     is WorkspaceUpdate.MissingLocally -> showMissing(session, update.paths)
                     is WorkspaceUpdate.SyncProblem -> notify(update.message, NotificationType.WARNING)
                     is WorkspaceUpdate.FileChanged, is WorkspaceUpdate.StreamChanged, WorkspaceUpdate.TreeChanged ->
-                        project.getService(PlatformEditors::class.java).refreshBanners()
+                        project.refreshDatamimicBanners()
                 }
             }
         }
@@ -224,6 +224,11 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
 
 internal fun Project.activeProject(): ActiveProject = getService(ActiveProject::class.java)
 
+/** Shows the current sync state in the banners of all open editors. */
+internal fun Project.refreshDatamimicBanners() {
+    FileEditorManager.getInstance(this).openFiles.forEach(EditorNotifications.getInstance(this)::updateNotifications)
+}
+
 /** Why an action for the platform project [expected] cannot run in this window now, or null when it can. */
 internal fun platformTargetError(
     expected: FolderIdentity,
@@ -283,11 +288,10 @@ private fun refreshAgentFiles(projectDir: Path, paths: List<String>) {
 class ActiveProjectStartup : ProjectActivity {
     override suspend fun execute(project: Project) {
         val active = project.activeProject()
-        val identity = active.identity ?: return
+        if (active.identity == null) return
         // WHY: the lifecycle knows the session only after the platform restored it.
         DatamimicPlatform.getInstance().state.first { it != AuthState.Unknown }
         active.open()
-        ensureNativeRunConfiguration(project, identity)
     }
 }
 

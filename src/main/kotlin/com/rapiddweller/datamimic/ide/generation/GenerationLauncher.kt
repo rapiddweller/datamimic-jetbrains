@@ -16,6 +16,7 @@ import com.rapiddweller.datamimic.core.generation.generationErrorText
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
+import com.rapiddweller.datamimic.ide.ToolWindowGeneration
 import com.rapiddweller.datamimic.ide.editing.flushPlatformEdits
 import com.rapiddweller.datamimic.ide.platformSession
 import kotlinx.coroutines.CancellationException
@@ -118,4 +119,20 @@ private fun issueText(issue: SyncIssue): String = when (issue) {
     is SyncIssue.MissingLocally -> "deleted here, but still on the platform"
     is SyncIssue.NotSyncable -> "this computer cannot store the platform file"
     is SyncIssue.Failed -> "the sync failed (${issue.message})"
+}
+
+/** The tool window entry point: the run shows in the Generation tool window. */
+class ToolWindowGenerationStarter : ToolWindowGeneration {
+    override fun start(project: Project, identity: FolderIdentity, taskType: TaskType, scope: CoroutineScope) {
+        startGeneration(
+            project = project,
+            identity = identity,
+            taskType = taskType,
+            scope = scope,
+            acceptRun = { run ->
+                RunResults.show(project, identity, run, scope)
+                true
+            },
+        )
+    }
 }

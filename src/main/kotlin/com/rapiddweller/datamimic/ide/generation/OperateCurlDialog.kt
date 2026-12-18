@@ -18,12 +18,12 @@ import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.CollectionListModel
 import com.intellij.ui.IdeBorderFactory
 import com.intellij.ui.JBColor
-import com.intellij.ui.SimpleListCellRenderer
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.components.JBTextField
 import com.intellij.ui.components.JBList
+import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
@@ -83,7 +83,7 @@ internal class OperateCurlDialog(
     private val scope = CoroutineScope(SupervisorJob())
     internal val taskBox = JComboBox(DefaultComboBoxModel(arrayOf(selectedTask, LATEST).distinct().toTypedArray()))
     internal val actionBox = JComboBox(DefaultComboBoxModel(NotMatchedAction.entries.toTypedArray())).apply {
-        renderer = SimpleListCellRenderer.create("") { it.wire }
+        renderer = textListCellRenderer { it?.wire.orEmpty() }
         toolTipText = "warn: the response names an operation without effect. error: the call fails with 422."
     }
     internal val rows = CollectionListModel(OperateRowEdit("case-1"))
@@ -93,7 +93,7 @@ internal class OperateCurlDialog(
     internal val idField = JBTextField()
     internal val operationsArea = monospace(JBTextArea(5, 40))
     internal val operationBox = JComboBox(DefaultComboBoxModel(format.operations.toTypedArray())).apply {
-        renderer = SimpleListCellRenderer.create("") { it.name }
+        renderer = textListCellRenderer { it?.name.orEmpty() }
     }
     internal val pathField = JBTextField(24).apply { emptyText.text = "${format.pathKind}, for example ${if (format == OperateFormat.XML) "//order/id" else "\$.customer.name"}" }
     internal val valueField = JBTextField(16).apply { emptyText.text = "Value, for example '2'" }
@@ -117,7 +117,7 @@ internal class OperateCurlDialog(
         title = "Build Operate curl"
         setOKButtonText("Close")
         init()
-        rowList.cellRenderer = SimpleListCellRenderer.create("") { it.toString() }
+        rowList.cellRenderer = textListCellRenderer { it?.toString().orEmpty() }
         rowList.selectedIndex = 0
         loadRow()
         wire()

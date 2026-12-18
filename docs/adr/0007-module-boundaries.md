@@ -36,7 +36,7 @@ the transport. All core modules can use them, but the IDE must not.
 | `core/mcp` | MCP credentials, token rotation, agent configuration, renewal timing | `McpAccess.publish`. `AgentConnection`: `publish`, `unregisterAgents` (Project only). `McpRenewalSchedule`. The agents `JunieAgent`, `AiAssistantAgent`, `ClaudeCodeAgent` and `GitIgnore`. | `McpAgent`, `McpServer`, `Publication`, `McpCredentialStore`, `McpCredentialLock` |
 | `core/project` | Open, activate, suspend and close a project; the shared workspaces; the agent lifecycle | `ProjectLifecycle`: `state`, `workspace`, `workspaces`, `prepareOpen`, `abandonOpen`, `activate`, `deactivate`, `refreshAgents`, `signedIn`, `sessionExpired`, `signOut`, `closeAll`, `belongsToOtherPlatform`, `reopenAdmission`, `dispose` | `ProjectState`, `ProjectEvent`, `ProjectWindow`, `OpenPreparation` |
 | `core/generation` | Readiness, dispatch, task observation, stop, history, comments, artifacts, Operate | `GenerationService`: `prepare`, `start`. `GenerationRun`: `refresh`, `stop`, `stopState`, `artifacts`, `close`. `ArtifactService`: `list`, `download`, `operate`. `GenerationApi`: `boundTo`, `history`, `updateComment`. `artifactSaveTarget`, `generationErrorText`, `operateCommand`. | `GenerationReadiness`, `GenerationPreparation`, `GenerationStart`, `GenerationSnapshot`, `StopState`, `RunObservation`, `TaskType`, `TaskStatus`, `GenerationTask`, `TaskComment`, `TaskArtifact`, `PreviewContent`, `ArtifactDownload`, `OperateRequest`, `OperateResponse` |
-| `core/creation` | Flow definitions (Container), requests and the creation process (Street) | `CreationService`: `templates`, `prepare`, `create`, `pullCreated`. `templateFlows`, `modelFlows`, `migrationFlows` (composition roots only). Street checks for the Truck: `targetPaths`, `nameProblem`, `sourceProblem`, `embeddedProblem`, `withEmbeddedFiles`. | `CreationFlow`, `Field`, `Choice`, `TextInput`, `FileInput`, `CreationRequest`, `CreationPreparation`, `CreationResult`, `FailureReason`, `CreatedFile` |
+| `core/creation` | Flow definitions (Container), requests and the creation process (Street) | `CreationService`: `templates`, `prepare`, `create`, `pullCreated`. `templateFlows`, `modelFlows`, `migrationFlows` (composition roots only). `withEmbeddedFiles`. Street checks for the Truck: `targetPaths`, `nameProblem`, `sourceProblem`, `embeddedProblem`. | `CreationFlow`, `Field`, `Choice`, `TextInput`, `FileInput`, `CreationRequest`, `CreationPreparation`, `CreationResult`, `FailureReason`, `CreatedFile` |
 | `core/lsp` | Language server connection, URI mapping, bridge, retries | `LanguageService`: `state`, `follow`, `reconnect`, `setEnabled`, `close`. `DocumentUris`. | `LanguageState`, `LanguageEndpoint`, `LanguagePlatform`, `LanguageBridge`, `LspLink` |
 | `ide` | Actions, dialogs, views, host events, host adapters, composition | Not a library. `ide/DatamimicPlatform.kt` is the composition root. | Not applicable |
 
@@ -77,7 +77,7 @@ flowchart TD
 1. Core has no JetBrains dependency (`com.intellij`, `org.jetbrains`).
 2. No module uses the `internal` declarations of another module.
 3. Each module depends only on the modules in the diagram above.
-4. The module dependency graph has no cycles.
+4. The module dependency graph has no cycles. The package dependency graph also has no cycles.
 5. The IDE does not use `WorkspaceApi` or `UploadTaskApi` outside the composition root. It does not use
    `PlatformSessionFence` or `dispatch`.
 6. No code outside `core/workspace` uses the Workspace parts `ProjectSync`, `FileSaver`, `LockService` and `FileBases`,
@@ -101,6 +101,16 @@ use a compiler or Konsist. A text scan finds known misuse. It does not prove sem
 - Operations without a consumer outside their class lost their public visibility: `LanguageService.connect` and
   `disconnect` (now private), `WorkspaceSession.streamState` and `hasPlatformUpdate` (now internal), and
   `DatamimicPlatform.workspace` (now private).
+- The root package `ide` does not use its subpackages. The subpackages use the root package. Two package cycles were
+  removed in #88:
+
+  | Cycle | Edge that closed it | Change |
+  |---|---|---|
+  | `core.creation` ↔ `core.creation.street` | `street/CreateFile.kt` used `Field` and `FileInput` | `withEmbeddedFiles` moved to `core.creation`, beside `FileInput`. KDoc links in Street name no `core.creation` class. |
+  | `ide` ↔ `ide.editing` | `ActiveProject` called `PlatformEditors.refreshBanners` | `Project.refreshDatamimicBanners` in `ide` calls the IDE API directly. |
+  | `ide` ↔ `ide.generation` | `ActiveProjectStartup` called `ensureNativeRunConfiguration` | `NativeRunConfigurationStartup` in `ide.generation` is its own startup activity. |
+  | `ide` ↔ `ide.generation` | `PlatformOperations` called `startGeneration` and `RunResults.show` | `PlatformOperations` calls the interface `ToolWindowGeneration`. `plugin.xml` registers `ToolWindowGenerationStarter` from `ide.generation` as its implementation. |
+
 - The Plugin Verifier runs only for a version tag. The epic verification runs it locally on the final commit.
 
 ## Exceptions / Deviations
@@ -114,12 +124,10 @@ The result differs from the target of #81 in these points:
 | `ProjectCatalog.listProjects` | `ProjectsApi.list` | One implementation is sufficient. |
 | `McpService` | `McpAccess`, `AgentConnection` and `ProjectLifecycle` | WP4 put the agent lifecycle in `ProjectLifecycle`. |
 | Folders `core/platform`, `core/session`, `api/`, `model/`, `internal/` | `core` holds Platform and Session. Kotlin `internal` marks the private parts. | Small modules stay simple. |
-| No cycles between packages | Two package cycles remain inside one module: `core/creation` with `core/creation/street`, and `ide` with `ide/editing` and `ide/generation`. The test checks cycles between modules only. | Not fixed in #88. A separate issue tracks them. |
 
 ## Known limits
 
 - After an IDE crash, an agent registration can stay until the token expires (ADR 0002).
-- One unreadable local file fails a full sync pass (`ProjectSync.pass()`).
 - A change of the MCP token role takes effect at the next publication, not at once (#82).
 - The platform does not give an atomic snapshot for generation or overwrite protection (#81).
 

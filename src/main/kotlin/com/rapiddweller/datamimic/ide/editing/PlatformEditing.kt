@@ -31,7 +31,6 @@ import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.platform.ide.progress.runWithModalProgressBlocking
 import com.intellij.ui.EditorNotificationPanel
 import com.intellij.ui.EditorNotificationProvider
-import com.intellij.ui.EditorNotifications
 import com.rapiddweller.datamimic.core.workspace.FileNotice
 import com.rapiddweller.datamimic.core.workspace.OwnerRelation
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
@@ -40,6 +39,7 @@ import com.rapiddweller.datamimic.core.workspace.UploadFailure
 import com.rapiddweller.datamimic.core.workspace.WriteAccess
 import com.rapiddweller.datamimic.ide.DatamimicPlatform
 import com.rapiddweller.datamimic.ide.SyncedFile
+import com.rapiddweller.datamimic.ide.refreshDatamimicBanners
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -82,10 +82,6 @@ class PlatformEditors(private val project: Project, private val scope: Coroutine
         }
     }
 
-    fun refreshBanners() {
-        FileEditorManager.getInstance(project).openFiles.forEach(EditorNotifications.getInstance(project)::updateNotifications)
-    }
-
     private fun resolve(title: String, block: suspend () -> Unit) {
         scope.launch(Dispatchers.EDT) {
             try {
@@ -95,7 +91,7 @@ class PlatformEditors(private val project: Project, private val scope: Coroutine
             } catch (e: Exception) {
                 Messages.showErrorDialog(project, e.message, title)
             }
-            refreshBanners()
+            project.refreshDatamimicBanners()
         }
     }
 }

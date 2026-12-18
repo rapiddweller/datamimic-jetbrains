@@ -5,6 +5,7 @@
 package com.rapiddweller.datamimic.core.creation
 
 import com.rapiddweller.datamimic.core.creation.street.CreationRequest
+import com.rapiddweller.datamimic.core.creation.street.embeddedContent
 import com.rapiddweller.datamimic.core.creation.street.nameProblem as genericNameProblem
 
 /** One choice in the creation dialog. A flow is plain data: it builds a request and does no I/O. */
@@ -62,3 +63,9 @@ data class TextInput(
 
 /** A local file. The dialog value is the path. The flow gets the Base64 content of the file. [extensions] have no dot. */
 data class FileInput(override val id: String, override val label: String, val extensions: List<String>) : Field
+
+/** [values] with the Base64 content of each [FileInput] file, for the flow. @throws java.io.IOException when a file cannot be read. */
+fun withEmbeddedFiles(fields: List<Field>, values: Map<String, String>): Map<String, String> =
+    values + fields.filterIsInstance<FileInput>().mapNotNull { field ->
+        values[field.id]?.trim()?.takeIf { it.isNotEmpty() }?.let { field.id to embeddedContent(it) }
+    }

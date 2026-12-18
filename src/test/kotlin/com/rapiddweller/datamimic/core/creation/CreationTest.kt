@@ -25,7 +25,6 @@ import com.rapiddweller.datamimic.core.creation.street.embeddedProblem
 import com.rapiddweller.datamimic.core.creation.street.nameProblem
 import com.rapiddweller.datamimic.core.creation.street.sourceProblem
 import com.rapiddweller.datamimic.core.creation.street.targetPaths
-import com.rapiddweller.datamimic.core.creation.street.withEmbeddedFiles
 import com.rapiddweller.datamimic.core.workspace.FileTemplate
 import com.rapiddweller.datamimic.core.workspace.LocksApi
 import com.rapiddweller.datamimic.core.workspace.NoEditor

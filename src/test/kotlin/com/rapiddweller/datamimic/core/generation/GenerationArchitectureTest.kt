@@ -38,8 +38,9 @@ class GenerationArchitectureTest {
 
     @Test
     fun `both entry points start a generation through the launcher, and the launcher uses the service`() {
-        val entryPoints = listOf("ide/PlatformOperations.kt", "ide/generation/NativeGenerationRunConfiguration.kt")
-        entryPoints.forEach { assertTrue(it, main.resolve(it).readText().contains("startGeneration(")) }
+        // WHY: the tool window reaches the launcher through ToolWindowGeneration, so the IDE root package does not depend on ide.generation.
+        assertTrue(main.resolve("ide/PlatformOperations.kt").readText().contains("ToolWindowGeneration.getInstance().start("))
+        val entryPoints = listOf("ide/generation/GenerationLauncher.kt", "ide/generation/NativeGenerationRunConfiguration.kt")
         val starters = sources(main).filter { file -> file.readLines().any { "startGeneration(" in it && "fun startGeneration(" !in it } }
         assertEquals(entryPoints.map { main.resolve(it).path }.sorted(), starters.map { it.path }.sorted())
         assertTrue(launcher.readText().contains("service.start("))
