@@ -4,10 +4,8 @@
 
 package com.rapiddweller.datamimic.core.generation
 
-import com.rapiddweller.datamimic.core.PlatformSessionFence
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.OutputStream
 
 /** What the last status read of a [GenerationRun] found out about its Platform task. */
 sealed interface RunObservation {
@@ -203,13 +201,8 @@ class GenerationRun(
         return found
     }
 
-    fun artifacts(): List<TaskArtifact> = api.artifacts(projectId, taskId)
-
-    internal fun downloadArtifact(path: String, output: OutputStream, keepGoing: () -> Boolean): PlatformSessionFence =
-        api.downloadArtifact(projectId, taskId, path, output, keepGoing)
-
-    internal fun downloadArtifacts(output: OutputStream, keepGoing: () -> Boolean): PlatformSessionFence =
-        api.downloadArtifacts(projectId, taskId, output, keepGoing)
+    /** The artifacts of the project of this task, with the platform binding of this run. */
+    val artifacts: ArtifactService get() = ArtifactService(api, projectId)
 
     /** Stops the observation; the Platform task keeps running. */
     fun close() {

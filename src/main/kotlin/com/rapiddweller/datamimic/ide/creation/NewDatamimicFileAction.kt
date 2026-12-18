@@ -13,11 +13,8 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.platform.ide.progress.ModalTaskOwner
 import com.intellij.platform.ide.progress.withModalProgress
-import com.rapiddweller.datamimic.core.PlatformException
+import com.rapiddweller.datamimic.core.creation.CreationResult
 import com.rapiddweller.datamimic.core.creation.container.templateFlows
-import com.rapiddweller.datamimic.core.creation.street.PlatformResult
-import com.rapiddweller.datamimic.core.creation.street.createOnPlatform
-import com.rapiddweller.datamimic.core.creation.street.targetPaths
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.ide.ActiveProject
 import com.rapiddweller.datamimic.ide.Cancellation
@@ -27,9 +24,9 @@ import com.rapiddweller.datamimic.ide.platformSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 private const val TITLE = "New DATAMIMIC File"
+private const val FAILED = "Cannot Create File"
 
 /**
  * Creates a file from a platform template in the selected folder of the window's DATAMIMIC project. This is the
@@ -52,13 +49,11 @@ class NewDatamimicFileAction : DumbAwareAction() {
 
 /** UI thread. Loads the file types, asks for the type and the name, creates the file and opens it. */
 private suspend fun create(project: Project, identity: FolderIdentity, dir: String) {
-    val platform = DatamimicPlatform.getInstance()
+    // WHY: the user can sign out or sign in to another platform while a dialog is open, so each step asks for the session.
+    val creation = DatamimicPlatform.getInstance().creation { platformSession(project, identity) }
     val owner = ModalTaskOwner.project(project)
     val flows = try {
-        val session = platformSession(project, identity)
-        templateFlows(withModalProgress(owner, "Loading DATAMIMIC file types", Cancellation.cancellable()) {
-            withContext(Dispatchers.IO) { platform.workspace.templates(session.projectId) }
-        })
+        templateFlows(withModalProgress(owner, "Loading DATAMIMIC file types", Cancellation.cancellable()) { creation.templates() })
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -67,32 +62,19 @@ private suspend fun create(project: Project, identity: FolderIdentity, dir: Stri
     if (flows.isEmpty()) return Messages.showInfoMessage(project, "The platform offers no file types for this project.", TITLE)
     var dialog = CreationDialog(project, flows, dir)
     while (dialog.showAndGet()) {
-        val request = dialog.flow.toRequest(dir, dialog.fileName)
-        // WHY: the user can sign out or sign in to another platform while the dialog is open.
-        val session = try {
-            platformSession(project, identity)
-        } catch (e: IllegalStateException) {
-            return fail(project, "Cannot Create File", e)
-        }
-        val result = try {
-            // WHY: no cancel button, because a cancel cannot stop a create that the platform already received.
-            withModalProgress(owner, "Creating ${request.targetPaths().joinToString()}", Cancellation.nonCancellable()) {
-                createOnPlatform(request, platform.workspace, platform.uploads, session)
-            }
+        val preparation = try {
+            creation.prepare(dialog.flow.toRequest(dir, dialog.fileName))
         } catch (e: CancellationException) {
             throw e
-        } catch (e: PlatformException) {
-            if (e.status !in 400..499) return fail(project, "Cannot Create File", e)
-            dialog = CreationDialog(project, flows, dir, dialog.flow.id, dialog.fileName, e.detail)
-            continue
         } catch (e: Exception) {
-            return fail(project, "Cannot Create File", e)
+            return fail(project, FAILED, e)
         }
-        val paths = when (result) {
-            is PlatformResult.Created -> result.paths
-            // WHY: only an upload task outlives the wait; a template create answers at once.
-            is PlatformResult.StillRunning -> return notify(project, "The platform still creates ${request.targetPaths().joinToString()}.")
+        // WHY: no cancel button, because a cancel cannot stop a create that the platform already received.
+        val result = withModalProgress(owner, "Creating ${preparation.targets.joinToString()}", Cancellation.nonCancellable()) {
+            creation.create(preparation)
         }
-        return pullAndOpen(project, owner, paths, session) { true }
+        if (result is CreationResult.Created) return pullAndOpen(project, owner, creation, preparation, result.paths) { true }
+        val retry = report(project, TITLE, FAILED, preparation.targets, result) ?: return
+        dialog = CreationDialog(project, flows, dir, dialog.flow.id, dialog.fileName, retry)
     }
 }

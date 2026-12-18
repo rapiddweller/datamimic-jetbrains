@@ -54,11 +54,11 @@ class LspBridge(
     /** Diagnostics for the IDE log; the bridge has no other way to say why nothing happens. */
     private val log: (String) -> Unit = {},
     private val pingIntervalMs: Long = PING_INTERVAL_MS,
-) : AutoCloseable {
-    val secret: String = UUID.randomUUID().toString()
+) : LanguageBridge {
+    override val secret: String = UUID.randomUUID().toString()
 
     private val listener = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
-    val port: Int = listener.localPort
+    override val port: Int = listener.localPort
 
     @Volatile
     private var client: Socket? = null

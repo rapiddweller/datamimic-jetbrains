@@ -93,7 +93,7 @@ flowchart TB
     GL["GenerationLauncher: save, sync, dispatch"]
     FL["File listener, write access, banners"]
     AP["ActiveProject: window notifications, banners"]
-    LSP["HostedLanguageServer: LSP API"]
+    LSP["HostedLanguageServer: LSP API adapter"]
   end
   subgraph core["core: no IntelliJ imports, plain JUnit"]
     HTTP["PlatformHttp and SessionService"]
@@ -103,16 +103,23 @@ flowchart TB
     SY["ProjectSync and ProjectFolder: three-way sync"]
     GEN[GenerationApi]
     GR["GenerationRun: status, logs, previews, artifacts"]
+    CR["CreationService: new files on the platform"]
+    AR["ArtifactService: list, download, operate"]
+    LS["LanguageService: language server connection"]
     BR["LspBridge: TCP to WebSocket"]
   end
   TW --> GL
   RC --> GL
   AP --> PL
   PL --> WS
+  CR --> WS
   PL --> MCP
   ide --> core
   GL --> GEN
   GEN --> GR
+  GR --> AR
+  PL --> LS
+  LS --> BR
   HTTP --> P[("DATAMIMIC Platform")]
   WS --> P
   SY --> D[("Local project folders")]

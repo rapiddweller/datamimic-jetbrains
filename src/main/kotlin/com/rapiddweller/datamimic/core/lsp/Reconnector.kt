@@ -61,7 +61,7 @@ class Reconnector(
         attempt = 0
     }
 
-    private companion object {
+    internal companion object {
         val WAITS_MS = listOf(2_000L, 5_000L, 15_000L, 60_000L)
     }
 }

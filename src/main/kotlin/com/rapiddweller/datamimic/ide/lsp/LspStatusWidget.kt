@@ -19,6 +19,7 @@ import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.StatusBarWidgetFactory
 import com.intellij.ui.awt.RelativePoint
 import com.intellij.util.Consumer
+import com.rapiddweller.datamimic.core.lsp.LanguageState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,7 +52,7 @@ private class LspStatusWidget(private val project: Project, private val scope: C
         scope.launch(Dispatchers.EDT) { server.state.collect { statusBar.updateWidget(WIDGET_ID) } }
     }
 
-    override fun getText(): String = "DATAMIMIC LSP: ${label(server.state.value.status)}"
+    override fun getText(): String = "DATAMIMIC LSP: ${label(server.state.value)}"
 
     override fun getAlignment(): Float = Component.CENTER_ALIGNMENT
 
@@ -71,9 +72,12 @@ private class LspStatusWidget(private val project: Project, private val scope: C
     }
 
     private fun actions() = DefaultActionGroup(
-        action("Turn On for This Project", { it == LspStatus.TURNED_OFF || it == LspStatus.FAILED }) { server.turnOn() },
-        action("Turn Off for This Project", { it == LspStatus.READY || it == LspStatus.CONNECTED || it == LspStatus.RECONNECTING }) { confirmTurnOff() },
-        action("Check Again", { it != LspStatus.SIGNED_OUT }) { server.checkAgain() },
+        action("Turn On for This Project", { it is LanguageState.Disabled || it is LanguageState.Rejected }) { server.turnOn() },
+        action(
+            "Turn Off for This Project",
+            { it is LanguageState.Ready || it is LanguageState.Connected || it is LanguageState.Reconnecting },
+        ) { confirmTurnOff() },
+        action("Check Again", { it !is LanguageState.Disconnected }) { server.checkAgain() },
     )
 
     private fun confirmTurnOff() {
@@ -88,25 +92,25 @@ private class LspStatusWidget(private val project: Project, private val scope: C
         if (confirmed) server.turnOff()
     }
 
-    private fun action(text: String, enabledWhen: (LspStatus) -> Boolean, perform: () -> Unit): AnAction =
+    private fun action(text: String, enabledWhen: (LanguageState) -> Boolean, perform: () -> Unit): AnAction =
         object : DumbAwareAction(text) {
             override fun getActionUpdateThread() = ActionUpdateThread.BGT
 
             override fun update(e: AnActionEvent) {
-                e.presentation.isEnabled = enabledWhen(server.state.value.status)
+                e.presentation.isEnabled = enabledWhen(server.state.value)
             }
 
             override fun actionPerformed(e: AnActionEvent) = perform()
         }
 
-    private fun label(status: LspStatus): String = when (status) {
-        LspStatus.SIGNED_OUT -> "signed out"
-        LspStatus.STARTING -> "starting…"
-        LspStatus.TURNED_OFF -> "off"
-        LspStatus.READY -> "ready"
-        LspStatus.CONNECTED -> "connected"
-        LspStatus.RECONNECTING -> "reconnecting…"
-        LspStatus.FAILED -> "error"
+    private fun label(state: LanguageState): String = when (state) {
+        is LanguageState.Disconnected -> "not connected"
+        is LanguageState.Connecting -> "starting…"
+        is LanguageState.Disabled -> "off"
+        is LanguageState.Ready -> "ready"
+        is LanguageState.Connected -> "connected"
+        is LanguageState.Reconnecting -> "reconnecting…"
+        is LanguageState.Rejected -> "refused"
     }
 
     override fun dispose() = Unit
