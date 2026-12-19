@@ -19,6 +19,7 @@ import com.rapiddweller.datamimic.core.workspace.SyncResult
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import java.nio.file.Path
 import java.time.Clock
+import java.util.Collections
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -165,6 +166,7 @@ class ProjectLifecycle(
             check(signedIn == identity.origin) { "Sign in to ${identity.origin.value} first." }
             project.state.value = ProjectState.Preparing
             var prepared = false
+            var failure: Throwable? = null
             try {
                 val workspace = withContext(Dispatchers.IO) { takeWorkspace(identity, folder, initialize = true) }
                 val unconfirmed = when (val sync = workspace.syncNow()) {
@@ -179,8 +181,11 @@ class ProjectLifecycle(
                 project.state.value = ProjectState.Prepared
                 prepared = true
                 OpenPreparation.Prepared(unconfirmed, publication.failures + publication.warnings)
+            } catch (e: Throwable) {
+                failure = e
+                throw e
             } finally {
-                if (!prepared) withContext(NonCancellable) { closeAndDrainLocked(project) }
+                if (!prepared) withContext(NonCancellable) { closeAndDrainLocked(project, failure) }
             }
         }
     }
@@ -201,7 +206,8 @@ class ProjectLifecycle(
         val project = project(window.identity.projectId)
         synchronized(lock) { if (project.windows.none { it === window }) project.windows += window }
         project.mutex.withLock {
-            if (connectLocked(project)) return@withLock
+            val unremoved = mutableListOf<AgentFailure>()
+            if (connectLocked(project, unremoved)) return@withLock report(unremoved)
             // WHY: a second window of an active project also shows the sync updates and the agent result.
             val session = registry.value(project.projectId)
             val publication = project.lastPublication
@@ -241,7 +247,10 @@ class ProjectLifecycle(
         reopenAdmission()
         registry.values().forEach(WorkspaceSession::start)
         return scope.launch {
-            for (project in projects()) launch { project.mutex.withLock { connectLocked(project) } }
+            // WHY: a failing report must not cancel the other projects, so the report comes after all of them.
+            val unremoved = Collections.synchronizedList(mutableListOf<AgentFailure>())
+            projects().map { project -> async { project.mutex.withLock { connectLocked(project, unremoved) } } }.awaitAll()
+            report(unremoved)
         }
     }
 
@@ -318,8 +327,8 @@ class ProjectLifecycle(
         }
     }
 
-    /** Returns true when it published to the agents. */
-    private suspend fun connectLocked(project: Project): Boolean {
+    /** Returns true when it published to the agents. It adds the agents that it could not clean up to [unremoved]; the caller reports them. */
+    private suspend fun connectLocked(project: Project, unremoved: MutableList<AgentFailure>): Boolean {
         val window = owner(project) ?: return false
         val origin = signedIn ?: return false
         if (origin != window.identity.origin) {
@@ -344,8 +353,8 @@ class ProjectLifecycle(
             return false
         }
         if (project.connection == null) project.connection = connection(window.identity, window.folder)
-        val unremoved = try {
-            publishLocked(project, window)
+        try {
+            unremoved += publishLocked(project, window)
         } catch (e: CancellationException) {
             failLocked(project)
             throw e
@@ -354,7 +363,6 @@ class ProjectLifecycle(
             window.report(ProjectEvent.ActivationFailed(e.message ?: e.javaClass.simpleName))
             return false
         }
-        report(unremoved)
         return true
     }
 
@@ -390,17 +398,26 @@ class ProjectLifecycle(
     private class Closed(val drain: Deferred<Unit>?, val unremoved: List<AgentFailure>)
 
     /** Closes the project, waits for the drain, and only then reports the agents that kept a configuration. */
-    private suspend fun closeAndDrainLocked(project: Project) {
+    private suspend fun closeAndDrainLocked(project: Project, primary: Throwable? = null) {
         val closed = closeLocked(project, release = true)
         try {
             closed.drain?.await()
-        } finally {
-            report(closed.unremoved)
+        } catch (e: Throwable) {
+            report(closed.unremoved, e)
+            throw e
         }
+        report(closed.unremoved, primary)
     }
 
-    private fun report(unremoved: List<AgentFailure>) {
-        if (unremoved.isNotEmpty()) cleanupFailed(unremoved)
+    /** With a [primary] failure, a failing callback does not replace it: the callback exception becomes a suppressed one. */
+    private fun report(unremoved: List<AgentFailure>, primary: Throwable? = null) {
+        if (unremoved.isEmpty()) return
+        try {
+            cleanupFailed(unremoved)
+        } catch (e: Exception) {
+            if (primary == null) throw e
+            primary.addSuppressed(e)
+        }
     }
 
     /** Removes the agents, then begins to give the workspace back. */
@@ -428,7 +445,11 @@ class ProjectLifecycle(
         if (project.reconnect?.isActive == true) return
         project.reconnect = scope.launch {
             synchronized(lock) { registry.shutdown(project.projectId) }?.await()
-            project.mutex.withLock { connectLocked(project) }
+            val unremoved = mutableListOf<AgentFailure>()
+            project.mutex.withLock {
+                connectLocked(project, unremoved)
+                report(unremoved)
+            }
         }
     }
 
