@@ -43,6 +43,7 @@ import com.rapiddweller.datamimic.core.lsp.LspLink
 import com.rapiddweller.datamimic.core.mcp.McpAccess
 import com.rapiddweller.datamimic.core.mcp.McpCredentialLock
 import com.rapiddweller.datamimic.core.mcp.McpCredentialStore
+import com.rapiddweller.datamimic.core.mcp.McpInstructions
 import com.rapiddweller.datamimic.core.mcp.ProjectTokensApi
 import com.rapiddweller.datamimic.core.project.ProjectLifecycle
 import com.rapiddweller.datamimic.core.workspace.LocalEditor
@@ -107,6 +108,8 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     val generation = GenerationApi(transport)
     private val lsp = LspApi(transport)
     private val locks = LocksApi(transport)
+    /** A new reader of the platform's agent guidance. Use one for each publication; it keeps its answer. */
+    fun newMcpGuidance() = McpInstructions(http)
     private val mcpAccess = McpAccess(
         ProjectTokensApi(transport), ApplicationInfo.getInstance().build.productCode,
         object : McpCredentialStore {

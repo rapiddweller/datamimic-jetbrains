@@ -118,7 +118,7 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
             platform.lifecycle.prepareOpen(
                 FolderIdentity(origin, target.id, target.name),
                 ProjectFolder(projectRoot),
-                junieAgent(projectRoot, EnvironmentUtil.getValue("PATH")),
+                junieAgent(projectRoot, EnvironmentUtil.getValue("PATH"), platform.newMcpGuidance()),
             )
         }
         val ready = when (preparation) {

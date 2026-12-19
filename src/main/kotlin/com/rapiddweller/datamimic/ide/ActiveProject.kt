@@ -29,6 +29,7 @@ import com.rapiddweller.datamimic.core.mcp.ClaudeCodeAgent
 import com.rapiddweller.datamimic.core.mcp.GitIgnore
 import com.rapiddweller.datamimic.core.mcp.JunieAgent
 import com.rapiddweller.datamimic.core.mcp.McpAgent
+import com.rapiddweller.datamimic.core.mcp.McpGuidance
 import com.rapiddweller.datamimic.core.mcp.Publication
 import com.rapiddweller.datamimic.core.process.findOnPath
 import com.rapiddweller.datamimic.core.project.ProjectEvent
@@ -186,12 +187,14 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** IDE agents of this window that can be connected automatically. */
     private fun windowAgents(projectDir: Path): List<McpAgent> {
         val path = EnvironmentUtil.getValue("PATH")
+        val guidance = platform.newMcpGuidance()
         return discoverSessionAgents(projectDir, path) + buildList {
-            add(junieAgent(projectDir, path, filesChanged = { refreshJunieFiles(projectDir) }))
+            add(junieAgent(projectDir, path, guidance, filesChanged = { refreshJunieFiles(projectDir) }))
             if (project.service<AiAssistantSettings>().publishMcp) {
                 add(AiAssistantAgent(
                     projectDir,
                     GitIgnore(projectDir, findOnPath("git", path)),
+                    guidance,
                     filesChanged = { refreshAiAssistantFiles(projectDir) },
                 ))
             }
@@ -265,15 +268,15 @@ internal fun discoverSessionAgents(projectDir: Path, path: String?): List<McpAge
 }
 
 /** Junie for the folder [projectDir]; [path] finds Git, so the token-bearing files stay out of the repository. */
-internal fun junieAgent(projectDir: Path, path: String?, filesChanged: () -> Unit = {}): JunieAgent =
-    JunieAgent(projectDir, GitIgnore(projectDir, findOnPath("git", path)), filesChanged = filesChanged)
+internal fun junieAgent(projectDir: Path, path: String?, guidance: McpGuidance, filesChanged: () -> Unit = {}): JunieAgent =
+    JunieAgent(projectDir, GitIgnore(projectDir, findOnPath("git", path)), guidance, filesChanged = filesChanged)
 
 internal fun refreshJunieFiles(projectDir: Path) {
     refreshAgentFiles(projectDir, listOf(JunieAgent.CONFIG_PATH, JunieAgent.EXCLUSIVE_GUIDANCE_PATH, JunieAgent.ROUTING_RULE_PATH))
 }
 
 internal fun refreshAiAssistantFiles(projectDir: Path) {
-    refreshAgentFiles(projectDir, listOf(AiAssistantAgent.CONFIG_PATH))
+    refreshAgentFiles(projectDir, listOf(AiAssistantAgent.CONFIG_PATH, AiAssistantAgent.GUIDANCE_PATH))
 }
 
 private fun refreshAgentFiles(projectDir: Path, paths: List<String>) {

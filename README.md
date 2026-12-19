@@ -24,7 +24,7 @@ generation runs, and MCP access for IDE agents.
 - Each window is one platform project, like in the platform UI; it scopes files, locks and IDE agents
   ([ADR 0002](docs/adr/0002-active-project-scope.md)).
 - IDE agents are connected to the project's MCP server automatically: Claude Code (local scope) and Junie
-  (`.junie/mcp/mcp.json` plus a project-local routing rule). The plugin creates and renews a short-lived project access
+  (`.junie/mcp/mcp.json` plus the platform's agent guidance, see [Agent guidance](#agent-guidance)). The plugin creates and renews a short-lived project access
   token from the existing platform session. AI Assistant is off by default; enable **Settings | Tools | DATAMIMIC** to
   publish its project-scoped `.ai/mcp/mcp.json` entry.
 - *New > DATAMIMIC File…* in the Project view creates a file from one of the platform's templates (entity data,
@@ -61,22 +61,44 @@ generation runs, and MCP access for IDE agents.
   the token from `$PROJECT_TOKEN`. The plugin never writes a token. **Run now** sends the call with the IDE
   session and shows the response.
 
-## Junie routing
+## Agent guidance
 
-Without existing Junie guidance, the plugin adds `.junie/AGENTS.md` for a connected DATAMIMIC project. It combines
-Junie-specific routing with a synchronized projection of Platform `MCP_SERVER_INSTRUCTIONS`: use canonical DM JSON,
-build exactly one candidate, run the bounded authoring dry run through `datamimic_build_model`, repair rejected work
-from its diagnostics, and commit only a Ready execution. It also forbids local project fallback, delegation, and
-agent-started generation; generation remains an explicit user action through the IDE's **DATAMIMIC Generation** Run
-Configuration or the Platform UI.
+The connected platform owns the agent guidance. During each MCP publication the plugin sends one MCP `initialize`
+request with the project token and reads `result.instructions`. The plugin keeps no copy of the text, so the guidance
+always matches the platform version.
 
-The plugin never replaces user-owned `.junie/AGENTS.md`, root `AGENTS.md`, `.junie/playbook.md`, or user rules. With
-combined guidance it uses `.junie/rules/datamimic.md` and warns when older Junie may need the routing included manually.
-Exclusive or legacy `.junie/guidelines.md` / `.junie/guidelines/` guidance remains untouched and requires manual
-inclusion. The token-bearing MCP entry is local, Git-ignored, and removed when the project disconnects.
-PasswordSafe retains the short-lived credential for reuse after restart.
+The plugin writes the text to these files. Before the platform text it adds its own IDE routing lines: use only the
+`datamimic_*` MCP tools and no local fallback. The platform text holds every other rule. Each file starts with a marker
+comment. The plugin changes or removes only a file with this marker, so it also replaces a user copy that keeps the
+marker line.
 
-## AI Assistant MCP
+| Agent | File |
+|---|---|
+| Junie | `.junie/AGENTS.md`, or `.junie/rules/datamimic.md` when user guidance exists |
+| AI Assistant (chat mode) | `.aiassistant/rules/datamimic.md` |
+
+AI Assistant reads this file as a project rule. The rule type is a setting in the IDE, not in the file. You can need to
+set the rule type of `datamimic.md` to **Always** in the AI Assistant settings. Not verified: the default type that the
+IDE applies to a new rule file.
+
+The plugin never replaces user-owned `.junie/AGENTS.md`, root `AGENTS.md`, `.junie/playbook.md`, user rules or a user
+`.aiassistant/rules/datamimic.md`. A file that Git tracks stays unchanged, and the plugin tells you. Legacy
+`.junie/guidelines.md` and `.junie/guidelines/` stay untouched and need a manual inclusion. The plugin adds the files to
+the local Git exclude. Each publication asks the platform again, so a new platform version reaches the files at the next
+publication.
+
+- The platform sends no instructions: the plugin writes no guidance, removes the guidance that it wrote earlier, keeps
+  the MCP configuration, and shows a warning.
+- The handshake fails, for example by a network error, a time-out or an HTTP error: the plugin keeps the guidance that
+  is there, keeps the MCP configuration, and shows a warning.
+
+When the project disconnects or the session ends, the plugin removes the AI Assistant rule, because it holds the
+platform text, and that text must not outlive the session. The Junie routing file stays, as ADR 0002 describes.
+
+## Junie and AI Assistant MCP
+
+The token-bearing MCP entry is local, Git-ignored, and removed when the project disconnects. PasswordSafe retains the
+short-lived credential for reuse after restart.
 
 Enable **Publish DATAMIMIC MCP configuration for AI Assistant** in **Settings | Tools | DATAMIMIC** for a connected
 project. The plugin owns only its `datamimic-platform` entry in `.ai/mcp/mcp.json`, renews it with the project token,
@@ -135,7 +157,6 @@ flowchart TB
 | Unit and plugin tests | `./gradlew test` |
 | Run an IDE with the plugin | `./gradlew runIde` |
 | Package | `./gradlew buildPlugin` |
-| Check Junie guidance against Platform | `./scripts/sync-agent-guidance.sh --check <platform-checkout>` |
 
 CI (`.github/workflows/build.yml`) tests and builds pull requests, pushes to `main`, and version tags. The downloaded
 `datamimic-plugin.zip` artifact is directly installable with **Install Plugin from Disk**. Non-tag builds use

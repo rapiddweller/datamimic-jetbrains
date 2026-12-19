@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -61,6 +62,7 @@ class ClaudeCodeAgent(private val cli: Path, private val projectDir: Path) : Mcp
 class JunieAgent(
     private val projectDir: Path,
     private val git: GitIgnore,
+    private val guidance: McpGuidance,
     managedServer: McpServer? = null,
     private val filesChanged: () -> Unit = {},
 ) : McpAgent {
@@ -78,25 +80,25 @@ class JunieAgent(
         allowLegacyUrlEntry = true,
     )
 
-    override fun register(server: McpServer): List<String> = config.register(server, ::publishGuidance)
+    override fun register(server: McpServer): List<String> = config.register(server) { publishGuidance(server) }
 
     /** Removes only the token-bearing entry this plugin owns; user-owned or malformed configuration is untouched. */
     override fun unregister() = config.unregister()
 
-    private fun excludeFromGit(relativePath: String) {
-        if (!git.exclude(relativePath)) excludeBeforeGitInit(relativePath)
-    }
-
-    private fun excludeBeforeGitInit(relativePath: String) {
-        val ignore = projectDir.resolve(".junie/.gitignore")
-        val pattern = "/${relativePath.removePrefix(".junie/")}"
-        val current = if (ignore.exists()) ignore.readText() else ""
-        if (current.lines().any { it.trim() == pattern }) return
-        Files.createDirectories(ignore.parent)
-        Files.writeString(ignore, current + (if (current.isEmpty() || current.endsWith("\n")) "" else "\n") + pattern + "\n")
-    }
-
-    private fun publishGuidance(): List<String> {
+    private fun publishGuidance(server: McpServer): List<String> {
+        val instructions = try {
+            guidance.instructions(server)
+        } catch (e: McpAgentException) {
+            return listOf(guidanceNotUpdated(e))
+        }
+        if (instructions == null) {
+            return buildList {
+                removePluginExclusiveGuidance()?.let(::add)
+                removePluginRoutingRule()?.let(::add)
+                add(GUIDANCE_MISSING)
+            }
+        }
+        val text = guidanceText(instructions)
         if (hasLegacyGuidance()) {
             return buildList {
                 removePluginExclusiveGuidance()?.let(::add)
@@ -111,26 +113,26 @@ class JunieAgent(
             }
         }
         if (!hasUserGuidance()) {
-            val warning = publishExclusiveGuidance()
+            val warning = publishExclusiveGuidance(text)
             return if (warning == null) listOfNotNull(removePluginRoutingRule()) else listOf(warning)
         }
         return buildList {
-            val routingWarning = publishRoutingRule()
+            val routingWarning = publishRoutingRule(text)
             if (routingWarning == null) removePluginExclusiveGuidance()?.let(::add) else add(routingWarning)
             add("Junie user guidance was kept; older Junie versions may need the DATAMIMIC MCP routing included manually.")
         }
     }
 
-    private fun publishExclusiveGuidance(): String? {
+    private fun publishExclusiveGuidance(text: String): String? {
         if (git.isTracked(EXCLUSIVE_GUIDANCE_PATH)) {
             return "$EXCLUSIVE_GUIDANCE_PATH is tracked by Git, so the plugin leaves it unchanged."
         }
         val current = runCatching { exclusiveGuidanceFile.takeIf(Files::isRegularFile)?.readText() }.getOrNull()
-        if (current != ROUTING_RULE) {
+        if (current != text) {
             Files.createDirectories(exclusiveGuidanceFile.parent)
-            Files.writeString(exclusiveGuidanceFile, ROUTING_RULE)
+            Files.writeString(exclusiveGuidanceFile, text)
         }
-        excludeFromGit(EXCLUSIVE_GUIDANCE_PATH)
+        excludeLocally(projectDir, git, EXCLUSIVE_GUIDANCE_PATH)
         return null
     }
 
@@ -152,7 +154,7 @@ class JunieAgent(
         return null
     }
 
-    private fun publishRoutingRule(): String? {
+    private fun publishRoutingRule(text: String): String? {
         if (routingPathHasSymbolicLink()) {
             return "$ROUTING_RULE_PATH or its parent is a symbolic link; it was left unchanged. Add the DATAMIMIC MCP-only routing manually."
         }
@@ -171,14 +173,14 @@ class JunieAgent(
         if (current != null && !isKnownPluginGuidance(current)) {
             return "$ROUTING_RULE_PATH already contains user guidance; it was left unchanged. Add the DATAMIMIC MCP-only routing there."
         }
-        if (current != ROUTING_RULE) {
+        if (current != text) {
             if (git.isTracked(ROUTING_RULE_PATH)) {
                 return "$ROUTING_RULE_PATH is tracked by Git, so the plugin leaves it unchanged."
             }
             Files.createDirectories(routingRuleFile.parent)
-            Files.writeString(routingRuleFile, ROUTING_RULE)
+            Files.writeString(routingRuleFile, text)
         }
-        excludeFromGit(ROUTING_RULE_PATH)
+        excludeLocally(projectDir, git, ROUTING_RULE_PATH)
         return null
     }
 
@@ -212,10 +214,7 @@ class JunieAgent(
             runCatching { isKnownPluginGuidance(file.readText()) }.getOrDefault(false)
 
     private fun isKnownPluginGuidance(content: String): Boolean =
-        content in KNOWN_PLUGIN_GUIDANCE || sha256(content) in PREVIOUS_GUIDANCE_SHA256
-
-    private fun sha256(content: String): String =
-        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8)))
+        isPluginGuidance(content) || content in PREVIOUS_ROUTING_RULES || sha256(content) in PREVIOUS_GUIDANCE_SHA256
 
     private fun routingPathHasSymbolicLink(): Boolean =
         listOf(".junie", ".junie/rules", ROUTING_RULE_PATH).any { Files.isSymbolicLink(projectDir.resolve(it)) }
@@ -229,9 +228,6 @@ class JunieAgent(
         const val LEGACY_GUIDELINES_DIRECTORY = ".junie/guidelines"
         const val ROUTING_RULE_PATH = ".junie/rules/datamimic.md"
         const val CONFIG_TEMP_DIR = ".junie/mcp/.datamimic-tmp"
-        private val AUTHORING_WORKFLOW = checkNotNull(
-            JunieAgent::class.java.getResourceAsStream("/junie/datamimic-agent-workflow.md"),
-        ) { "Missing packaged DATAMIMIC agent workflow" }.bufferedReader(Charsets.UTF_8).use { it.readText().trim() }
         val PREVIOUS_ROUTING_RULES = setOf(
             """
                 # DATAMIMIC Platform routing
@@ -250,38 +246,29 @@ class JunieAgent(
                 If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or reconnect the DATAMIMIC project.
             """.trimIndent() + "\n",
         )
-        private val ROUTING_PREFIX = """
-            # DATAMIMIC Platform routing
-
-            For every request about this DATAMIMIC Platform project, use only the available `datamimic_*` MCP tools. Begin with an available read-only `datamimic_*` tool.
-
-            Never inspect or modify DATAMIMIC project content through workspace files, local filesystem or search, terminal commands, local skills, another MCP server, or a subagent. Do not fall back when a DATAMIMIC tool is unavailable or returns an error.
-
-            ## Connected DATAMIMIC MCP workflow
-        """.trimIndent()
-        private val ROUTING_SUFFIX = """
-            Never start data generation or execute the project through agent tools. Generation is an explicit user action through the IDE's DATAMIMIC Generation Run configuration or the Platform UI.
-
-            If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or reconnect the DATAMIMIC project.
-        """.trimIndent()
-        val ROUTING_RULE = "$ROUTING_PREFIX\n\n$AUTHORING_WORKFLOW\n\n$ROUTING_SUFFIX\n"
-        val KNOWN_PLUGIN_GUIDANCE = PREVIOUS_ROUTING_RULES + ROUTING_RULE
-        // WHY: earlier development builds projected the same workflow in compact and Markdown-rendered forms.
+        // WHY: earlier builds packaged the workflow text and wrote it in compact, Markdown and full forms.
         private val PREVIOUS_GUIDANCE_SHA256 = setOf(
             "f0c4a6749a799308a8dfde8f9a9029edf10c91ce5a505e6eba6dde52ed946a9c",
             "d05d24833016f23cc20ec3fab5461286b78c82746704bf67c125fa28796c2917",
+            // The last packaged ROUTING_RULE of version 0.5.0: routing lines, packaged workflow, closing lines.
+            "fcdad46c87eb38bd59df12f984e97dc8c4c006cc6ff853b527ccb9c004b74235",
         )
     }
 }
 
-/** AI Assistant reads project MCP servers from `.ai/mcp/mcp.json` when its own project setting enables it. */
+/**
+ * AI Assistant, through the project's `.ai/mcp/mcp.json` when its own project setting enables it. Its chat mode reads
+ * project rules from `.aiassistant/rules`, so the platform guidance goes there.
+ */
 class AiAssistantAgent(
-    projectDir: Path,
-    git: GitIgnore,
+    private val projectDir: Path,
+    private val git: GitIgnore,
+    private val guidance: McpGuidance,
     managedServer: McpServer? = null,
-    filesChanged: () -> Unit = {},
+    private val filesChanged: () -> Unit = {},
 ) : McpAgent {
     override val displayName = "AI Assistant"
+    private val guidanceFile: Path = projectDir.resolve(GUIDANCE_PATH)
     private val config = ProjectMcpConfig(
         displayName,
         projectDir,
@@ -294,14 +281,118 @@ class AiAssistantAgent(
         acceptBlankConfig = true,
     )
 
-    override fun register(server: McpServer): List<String> = config.register(server)
+    override fun register(server: McpServer): List<String> = config.register(server) { publishGuidance(server) }
 
-    override fun unregister() = config.unregister()
+    override fun unregister() {
+        // WHY: the token must go even when the rule file cannot be checked, for example without Git.
+        try {
+            removeGuidance()
+        } finally {
+            config.unregister()
+        }
+    }
+
+    private fun publishGuidance(server: McpServer): List<String> {
+        val instructions = try {
+            guidance.instructions(server)
+        } catch (e: McpAgentException) {
+            return listOf(guidanceNotUpdated(e))
+        }
+        if (instructions == null) return listOfNotNull(removeGuidance(), GUIDANCE_MISSING)
+        val text = guidanceText(instructions)
+        guidanceProblem()?.let { return listOf(it) }
+        if (runCatching { guidanceFile.takeIf(Files::isRegularFile)?.readText() }.getOrNull() != text) {
+            if (git.isTracked(GUIDANCE_PATH)) return listOf("$GUIDANCE_PATH is tracked by Git, so the plugin leaves it unchanged.")
+            try {
+                Files.createDirectories(guidanceFile.parent)
+                Files.writeString(guidanceFile, text)
+            } catch (e: IOException) {
+                return listOf("$GUIDANCE_PATH cannot be written (${e.javaClass.simpleName}); the MCP configuration is still published.")
+            }
+            filesChanged()
+        }
+        excludeLocally(projectDir, git, GUIDANCE_PATH)
+        return emptyList()
+    }
+
+    /** Why the plugin must not change [guidanceFile], or null when it can. */
+    private fun guidanceProblem(): String? = when {
+        listOf(".aiassistant", ".aiassistant/rules", GUIDANCE_PATH).any { Files.isSymbolicLink(projectDir.resolve(it)) } ->
+            "$GUIDANCE_PATH or its parent is a symbolic link; it was left unchanged."
+        listOf(".aiassistant", ".aiassistant/rules").any {
+            val directory = projectDir.resolve(it)
+            Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        } -> "$GUIDANCE_PATH has a parent that is not a directory; it was left unchanged."
+        Files.exists(guidanceFile, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !isPluginOwned() ->
+            "$GUIDANCE_PATH already contains user guidance; it was left unchanged."
+        else -> null
+    }
+
+    /** Deletes the rule file when this plugin wrote it. Returns a warning when Git tracks it. */
+    private fun removeGuidance(): String? {
+        if (guidanceProblem() != null || !Files.exists(guidanceFile, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null
+        if (git.isTracked(GUIDANCE_PATH)) return "$GUIDANCE_PATH is tracked by Git, so the plugin leaves it unchanged."
+        Files.delete(guidanceFile)
+        runCatching { Files.deleteIfExists(guidanceFile.parent) }
+        filesChanged()
+        return null
+    }
+
+    private fun isPluginOwned(): Boolean =
+        Files.isRegularFile(guidanceFile, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            runCatching { isPluginGuidance(guidanceFile.readText()) }.getOrDefault(false)
 
     internal companion object {
         const val CONFIG_PATH = ".ai/mcp/mcp.json"
         const val CONFIG_TEMP_DIR = ".ai/mcp/.datamimic-tmp"
+        const val GUIDANCE_PATH = ".aiassistant/rules/datamimic.md"
     }
+}
+
+private const val GUIDANCE_MARKER = "<!-- datamimic-jetbrains: managed guidance -->"
+
+/**
+ * The guidance file of every agent: the plugin's IDE routing lines, then the platform's [instructions]. The platform
+ * text owns every other policy. The marker tells a later run that the plugin wrote the file, because the platform
+ * text changes with its version.
+ */
+internal fun guidanceText(instructions: String): String = """
+    |$GUIDANCE_MARKER
+    |
+    |# DATAMIMIC Platform routing
+    |
+    |For every request about this DATAMIMIC Platform project, use only the available `datamimic_*` MCP tools. Begin with an available read-only `datamimic_*` tool.
+    |
+    |Never inspect or modify DATAMIMIC project content through workspace files, local filesystem or search, terminal commands, local skills, another MCP server, or a subagent. Do not fall back when a DATAMIMIC tool is unavailable or returns an error.
+    |
+    |## Connected DATAMIMIC MCP workflow
+    |
+    |""".trimMargin() + instructions + "\n"
+
+internal fun isPluginGuidance(content: String): Boolean = content.startsWith(GUIDANCE_MARKER)
+
+private const val GUIDANCE_MISSING =
+    "DATAMIMIC agent guidance was not published: the platform sent no MCP instructions. The plugin removed the guidance that it wrote earlier."
+
+/** A failed handshake keeps the guidance that is there; only a platform without instructions removes it. */
+private fun guidanceNotUpdated(reason: McpAgentException) =
+    "DATAMIMIC agent guidance was not updated: ${reason.message}. The plugin kept the earlier guidance. Reconnect the project to try again."
+
+private fun sha256(content: String): String =
+    HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8)))
+
+/**
+ * Keeps [relativePath] out of Git. Before Git is initialized, a `.gitignore` in the folder that owns the file does it,
+ * because Git reads that file once the repository exists.
+ */
+private fun excludeLocally(projectDir: Path, git: GitIgnore, relativePath: String) {
+    if (git.exclude(relativePath)) return
+    val ignore = projectDir.resolve(relativePath.substringBefore('/')).resolve(".gitignore")
+    val pattern = "/${relativePath.substringAfter('/')}"
+    val current = if (ignore.exists()) ignore.readText() else ""
+    if (current.lines().any { it.trim() == pattern }) return
+    Files.createDirectories(ignore.parent)
+    Files.writeString(ignore, current + (if (current.isEmpty() || current.endsWith("\n")) "" else "\n") + pattern + "\n")
 }
 
 /** Shared safe owner for a project's `datamimic-platform` MCP JSON entry. */
