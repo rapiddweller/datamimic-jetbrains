@@ -20,7 +20,6 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.components.JBScrollPane
 import com.rapiddweller.datamimic.core.DOWNLOAD_TIMEOUT
 import com.rapiddweller.datamimic.core.generation.ArtifactDownload
-import com.rapiddweller.datamimic.core.generation.ArtifactService
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.generation.OperateFormat
 import com.rapiddweller.datamimic.core.generation.TaskArtifact
@@ -114,7 +113,7 @@ internal class ArtifactBrowser(
             return
         }
         OperateCurlDialog(project, artifactPath, format, run.taskId, identity) { task, body ->
-            ArtifactService(DatamimicPlatform.getInstance().generation.boundTo(identity.origin), identity.projectId).operate(task, body)
+            DatamimicPlatform.getInstance().artifacts(identity).operate(task, body)
         }.show()
     }
 

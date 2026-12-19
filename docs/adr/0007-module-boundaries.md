@@ -41,7 +41,9 @@ the transport. All core modules can use them, but the IDE must not.
 | `ide` | Actions, dialogs, views, host events, host adapters, composition | Not a library. `ide/DatamimicPlatform.kt` is the composition root. | Not applicable |
 
 The composition root builds the platform API adapters (`WorkspaceApi`, `UploadTaskApi`, `LocksApi`, `GenerationApi`,
-`LspApi`, `LspBridge`, `ProjectTokensApi`) and gives them to the core services. No other IDE file builds them.
+`LspApi`, `LspBridge`, `ProjectTokensApi`) and gives them to the core services. It also builds `ArtifactService`
+(`DatamimicPlatform.artifacts`). No other IDE file builds them. The Tasks view reads `DatamimicPlatform.generation`
+without naming its type.
 
 ### Allowed dependencies
 
@@ -78,8 +80,8 @@ flowchart TD
 2. No module uses the `internal` declarations of another module.
 3. Each module depends only on the modules in the diagram above.
 4. The module dependency graph has no cycles. The package dependency graph also has no cycles.
-5. The IDE does not use `WorkspaceApi` or `UploadTaskApi` outside the composition root. It does not use
-   `PlatformSessionFence` or `dispatch`.
+5. The IDE does not use `WorkspaceApi`, `UploadTaskApi`, `GenerationApi` or `ArtifactService` outside the composition
+   root. It does not use `PlatformSessionFence` or `dispatch`.
 6. No code outside `core/workspace` uses the Workspace parts `ProjectSync`, `FileSaver`, `LockService` and `FileBases`,
    or the `sync`, `saver`, `locks` and `bases` properties of a session.
 

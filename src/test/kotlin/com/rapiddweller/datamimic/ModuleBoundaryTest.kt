@@ -53,7 +53,7 @@ class ModuleBoundaryTest {
             source("core/generation/Bad.kt", "package $BASE.core.generation\nimport $BASE.core.workspace.Store\nimport $BASE.core.creation.Flow\n"),
             source("core/creation/Bad.kt", "package $BASE.core.creation\nclass Flow\nval x = $BASE.core.generation.Run()\n"),
             source("core/project/Bad.kt", "package $BASE.core.project\nfun f() { session.saver.state(p) }\n"),
-            source("ide/Bad.kt", "package $BASE.ide\nval api = WorkspaceApi(transport)\nfun f() { generation.dispatch(id, type); session.locks.access(p) }\n"),
+            source("ide/Bad.kt", "package $BASE.ide\nval api = WorkspaceApi(transport)\nval s = ArtifactService(GenerationApi(t), id)\nfun f() { generation.dispatch(id, type); session.locks.access(p) }\n"),
         )
         assertEquals(listOf("core/Bad.kt: com.intellij"), jetBrainsInCore(bad))
         assertEquals(listOf("core/generation/Bad.kt -> core.workspace.Store"), internalUses(bad))
@@ -65,8 +65,8 @@ class ModuleBoundaryTest {
         assertEquals(emptyList<List<String>>(), cycles(graph(packageCycle)))
         assertEquals(listOf(listOf("$BASE.ide", "$BASE.ide.editing")), cycles(graph(packageCycle, byPackage = true)))
         assertTrue("core.generation -> core.creation" in forbiddenEdges(graph(bad)))
-        assertEquals(listOf("ide/Bad.kt:2: WorkspaceApi", "ide/Bad.kt:3: .dispatch("), ideOffenders(bad))
-        assertEquals(listOf("core/project/Bad.kt:2: .saver", "ide/Bad.kt:3: .locks"), workspacePartUses(bad))
+        assertEquals(listOf("ide/Bad.kt:2: WorkspaceApi", "ide/Bad.kt:3: ArtifactService", "ide/Bad.kt:3: GenerationApi", "ide/Bad.kt:4: .dispatch("), ideOffenders(bad))
+        assertEquals(listOf("core/project/Bad.kt:2: .saver", "ide/Bad.kt:4: .locks"), workspacePartUses(bad))
     }
 
     @Test
@@ -200,7 +200,10 @@ class ModuleBoundaryTest {
         return result.sortedBy { it.first() }
     }
 
-    /** IDE code outside the composition root does not build the raw platform APIs, and no IDE code dispatches a task. */
+    /**
+     * IDE code outside the composition root does not name the feature API adapters or `ArtifactService`, and no IDE code
+     * dispatches a task. The Tasks view reads `DatamimicPlatform.generation` without naming its type (ADR 0007).
+     */
     private fun ideOffenders(sources: List<Source>): List<String> =
         sources.filter { it.module == "ide" }.flatMap { source ->
             val rules = if (source.path == compositionRoot) IDE_RULES.drop(1) else IDE_RULES
@@ -229,7 +232,7 @@ class ModuleBoundaryTest {
         // The first rule applies outside the composition root only.
         // WHY: `fun dispatch(` is not a call.
         val IDE_RULES = listOf(
-            Regex("""\b(WorkspaceApi|UploadTaskApi)\b"""),
+            Regex("""\b(WorkspaceApi|UploadTaskApi|GenerationApi|ArtifactService)\b"""),
             Regex("""\bPlatformSessionFence\b|(?<!fun )\.dispatch\("""),
         )
 
