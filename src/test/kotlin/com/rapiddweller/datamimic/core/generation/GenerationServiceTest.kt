@@ -5,6 +5,8 @@
 package com.rapiddweller.datamimic.core.generation
 
 import com.rapiddweller.datamimic.core.FakePlatform
+import com.rapiddweller.datamimic.core.PlatformErrorCode
+import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
@@ -134,7 +136,7 @@ class GenerationServiceTest {
 
             assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         }
-        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_TIMEOUT), prepare(files(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT))).readiness)
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_TIMEOUT, "60"), prepare(files(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT))).readiness)
         assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_CANCELLED), prepare(files(SyncResult.NotFinished(SyncResult.Reason.CANCELLED))).readiness)
         assertTrue(platform.generationRequests.isEmpty())
     }
@@ -146,6 +148,15 @@ class GenerationServiceTest {
         assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "Connection refused"), preparation.readiness)
         assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         assertTrue(platform.generationRequests.isEmpty())
+    }
+
+    @Test
+    fun `a platform error keeps its error code, and another error has none`() {
+        val refused = prepare(FakeFiles({ throw PlatformException(409, PlatformErrorCode.CONFLICT, "Busy") })).readiness
+        val local = prepare(FakeFiles({ throw IOException("disk full") })).readiness
+
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "Busy", PlatformErrorCode.CONFLICT), refused)
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "disk full", null), local)
     }
 
     @Test

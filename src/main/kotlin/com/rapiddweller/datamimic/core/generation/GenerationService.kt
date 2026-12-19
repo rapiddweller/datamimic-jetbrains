@@ -4,6 +4,8 @@
 
 package com.rapiddweller.datamimic.core.generation
 
+import com.rapiddweller.datamimic.core.PlatformErrorCode
+import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.core.workspace.SyncResult
@@ -34,8 +36,12 @@ sealed interface GenerationReadiness {
         }
     }
 
-    /** The sync state is not known. A run must not start. [reason] tells why; [detail] is the error text of [BlockReason.SYNC_FAILED]. */
-    data class Blocked(val reason: BlockReason, val detail: String? = null) : GenerationReadiness
+    /**
+     * The sync state is not known. A run must not start. [reason] tells why. [detail] is the error text of
+     * [BlockReason.SYNC_FAILED] or the wait of [BlockReason.SYNC_TIMEOUT] in seconds. [code] is the platform error code
+     * of a [BlockReason.SYNC_FAILED] that the platform answered.
+     */
+    data class Blocked(val reason: BlockReason, val detail: String? = null, val code: PlatformErrorCode? = null) : GenerationReadiness
 }
 
 /** Why a generation cannot start. The [code] is stable, so logs and tests do not depend on the wording of the UI. */
@@ -136,7 +142,7 @@ class GenerationService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, generationErrorText(e))
+            return GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, generationErrorText(e), (e as? PlatformException)?.code)
         }
         return when (result) {
             SyncResult.Completed -> GenerationReadiness.Ready
@@ -149,6 +155,7 @@ class GenerationService(
                     SyncResult.Reason.TIMEOUT -> BlockReason.SYNC_TIMEOUT
                     SyncResult.Reason.CANCELLED -> BlockReason.SYNC_CANCELLED
                 },
+                detail = syncTimeout.inWholeSeconds.toString().takeIf { result.reason == SyncResult.Reason.TIMEOUT },
             )
         }
     }
