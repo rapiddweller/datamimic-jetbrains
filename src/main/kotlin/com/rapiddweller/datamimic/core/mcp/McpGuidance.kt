@@ -6,7 +6,6 @@ package com.rapiddweller.datamimic.core.mcp
 
 import com.rapiddweller.datamimic.core.PlatformHeader
 import com.rapiddweller.datamimic.core.json
-import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -16,7 +15,6 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -60,18 +58,15 @@ class McpInstructions(private val http: HttpClient, private val timeout: Duratio
         } catch (_: IllegalArgumentException) {
             throw McpAgentException("the MCP server address or headers are invalid")
         }
-        val body = AtomicReference<InputStream?>()
-        val sent = http.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
-        // WHY: the request timeout ends at the response headers; an event stream can stay open without an answer.
-        val exchange = sent.thenApplyAsync { response -> read(response, body) }.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
-        val reply = try {
+        // WHY: the request timeout ends at the response headers; this limit also covers the body.
+        val exchange = http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
+        val response = try {
             exchange.get()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw McpAgentException("the MCP handshake was interrupted")
         } catch (e: ExecutionException) {
             throw when (val cause = e.cause) {
-                is McpAgentException -> cause
                 is TimeoutException -> McpAgentException("the MCP handshake timed out")
                 else -> McpAgentException("the MCP handshake failed (${(cause ?: e).javaClass.simpleName})")
             }
@@ -80,9 +75,12 @@ class McpInstructions(private val http: HttpClient, private val timeout: Duratio
         } catch (e: RuntimeException) {
             throw McpAgentException("the MCP handshake failed (${e.javaClass.simpleName})")
         } finally {
-            sent.cancel(true)
-            body.get()?.let { runCatching(it::close) }
+            exchange.cancel(true)
         }
+        if (response.statusCode() !in 200..299) throw McpAgentException("the MCP handshake answered HTTP ${response.statusCode()}")
+        val isJson = response.headers().firstValue(PlatformHeader.CONTENT_TYPE.wireName).orElse("").startsWith("application/json")
+        val reply = if (isJson) runCatching { json.parseToJsonElement(response.body()).jsonObject }.getOrNull() else null
+        reply ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
         reply["error"]?.let { throw McpAgentException("the MCP handshake was refused") }
         val result = reply["result"] as? JsonObject ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
         return when (val instructions = result["instructions"]) {
@@ -91,24 +89,6 @@ class McpInstructions(private val http: HttpClient, private val timeout: Duratio
             else -> throw McpAgentException("the MCP handshake answered with an unreadable body")
         }
     }
-
-    private fun read(response: HttpResponse<InputStream>, body: AtomicReference<InputStream?>): JsonObject {
-        body.set(response.body())
-        response.body().use { input ->
-            if (response.statusCode() !in 200..299) throw McpAgentException("the MCP handshake answered HTTP ${response.statusCode()}")
-            val isEventStream = response.headers().firstValue(PlatformHeader.CONTENT_TYPE.wireName).orElse("").startsWith("text/event-stream")
-            val reply = if (isEventStream) firstEventStreamAnswer(input) else runCatching {
-                json.parseToJsonElement(input.readAllBytes().toString(Charsets.UTF_8)).jsonObject
-            }.getOrNull()
-            return reply ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
-        }
-    }
-
-    /** The JSON-RPC response of the `initialize` request is the first `data` event with its id. Other events are skipped. */
-    private fun firstEventStreamAnswer(input: InputStream): JsonObject? = input.bufferedReader().lineSequence()
-        .filter { it.startsWith("data:") }
-        .mapNotNull { line -> runCatching { json.parseToJsonElement(line.removePrefix("data:").trim()).jsonObject }.getOrNull() }
-        .firstOrNull { it["id"] == JsonPrimitive(INITIALIZE_ID) }
 
     private companion object {
         const val INITIALIZE_ID = 1
