@@ -52,7 +52,7 @@ class McpGuidanceTest {
             exchange.responseHeaders.add("Content-Type", contentType)
             if (hang) {
                 exchange.sendResponseHeaders(200, 0)
-                exchange.responseBody.apply { write("event: ping\ndata:\n\n".toByteArray()); flush() }
+                exchange.responseBody.apply { write("{".toByteArray()); flush() }
                 release.await(30, TimeUnit.SECONDS)
                 return@createContext
             }
@@ -101,17 +101,6 @@ class McpGuidanceTest {
         val request = json.parseToJsonElement(body).jsonObject
         assertEquals("2.0", request.getValue("jsonrpc").jsonPrimitive.content)
         assertEquals("initialize", request.getValue("method").jsonPrimitive.content)
-    }
-
-    @Test
-    fun `an event stream answer gives the same guidance`() {
-        contentType = "text/event-stream"
-        reply = "event: message\ndata: ${result("""{"instructions":"$INSTRUCTIONS"}""")}\n\n"
-        val dir = temp.newFolder("sse")
-
-        assertTrue(aiAssistant(dir).register(server()).isEmpty())
-
-        assertEquals(guidanceText(INSTRUCTIONS), File(dir, AiAssistantAgent.GUIDANCE_PATH).readText())
     }
 
     @Test
@@ -220,7 +209,7 @@ class McpGuidanceTest {
     }
 
     @Test
-    fun `an event stream that stays open ends with a warning inside the bound`() {
+    fun `a body that stays open ends with a warning inside the bound`() {
         hang = true
         val dir = temp.newFolder("hang")
         val started = System.nanoTime()
@@ -233,14 +222,15 @@ class McpGuidanceTest {
     }
 
     @Test
-    fun `an event stream with a priming event before the answer works`() {
+    fun `an answer that is not JSON is a warning`() {
         contentType = "text/event-stream"
-        reply = "data:\n\nid: 0\ndata: not json\n\nevent: message\ndata: ${result("""{"instructions":"$INSTRUCTIONS"}""")}\n\n"
-        val dir = temp.newFolder("priming")
+        reply = "event: message\ndata: ${result("""{"instructions":"$INSTRUCTIONS"}""")}\n\n"
+        val dir = temp.newFolder("sse")
 
-        assertTrue(aiAssistant(dir).register(server()).isEmpty())
+        val warnings = aiAssistant(dir).register(server())
 
-        assertEquals(guidanceText(INSTRUCTIONS), File(dir, AiAssistantAgent.GUIDANCE_PATH).readText())
+        assertTrue(warnings.single().contains("unreadable"))
+        assertFalse(File(dir, AiAssistantAgent.GUIDANCE_PATH).exists())
     }
 
     @Test
