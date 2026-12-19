@@ -37,6 +37,9 @@ class ModuleBoundaryTest {
     /** The composition root builds the platform API adapters and hands them to the core services. */
     private val compositionRoot = "ide/DatamimicPlatform.kt"
 
+    /** The only IDE files besides the composition root that read `DatamimicPlatform.generation` (ADR 0007). */
+    private val generationApiReaders = setOf(compositionRoot, "ide/generation/GenerationTasksView.kt")
+
     @Test
     fun `the scan finds the sources of each module`() {
         val modules = sources().groupBy { it.module }
@@ -53,7 +56,7 @@ class ModuleBoundaryTest {
             source("core/generation/Bad.kt", "package $BASE.core.generation\nimport $BASE.core.workspace.Store\nimport $BASE.core.creation.Flow\n"),
             source("core/creation/Bad.kt", "package $BASE.core.creation\nclass Flow\nval x = $BASE.core.generation.Run()\n"),
             source("core/project/Bad.kt", "package $BASE.core.project\nfun f() { session.saver.state(p) }\n"),
-            source("ide/Bad.kt", "package $BASE.ide\nval api = WorkspaceApi(transport)\nfun f() { generation.dispatch(id, type); session.locks.access(p) }\n"),
+            source("ide/Bad.kt", "package $BASE.ide\nval api = WorkspaceApi(transport)\nval s = ArtifactService(GenerationApi(t), id)\nfun f() { generation.dispatch(id, type); session.locks.access(p) }\n"),
         )
         assertEquals(listOf("core/Bad.kt: com.intellij"), jetBrainsInCore(bad))
         assertEquals(listOf("core/generation/Bad.kt -> core.workspace.Store"), internalUses(bad))
@@ -65,8 +68,13 @@ class ModuleBoundaryTest {
         assertEquals(emptyList<List<String>>(), cycles(graph(packageCycle)))
         assertEquals(listOf(listOf("$BASE.ide", "$BASE.ide.editing")), cycles(graph(packageCycle, byPackage = true)))
         assertTrue("core.generation -> core.creation" in forbiddenEdges(graph(bad)))
-        assertEquals(listOf("ide/Bad.kt:2: WorkspaceApi", "ide/Bad.kt:3: .dispatch("), ideOffenders(bad))
-        assertEquals(listOf("core/project/Bad.kt:2: .saver", "ide/Bad.kt:3: .locks"), workspacePartUses(bad))
+        assertEquals(listOf("ide/Bad.kt:2: WorkspaceApi", "ide/Bad.kt:3: ArtifactService", "ide/Bad.kt:3: GenerationApi", "ide/Bad.kt:4: .dispatch("), ideOffenders(bad))
+        assertEquals(listOf("core/project/Bad.kt:2: .saver", "ide/Bad.kt:4: .locks"), workspacePartUses(bad))
+        val apiReader = listOf(
+            source("ide/generation/Other.kt", "package $BASE.ide.generation\nfun f() { DatamimicPlatform.getInstance().generation.boundTo(origin) }\n"),
+            source("ide/generation/GenerationTasksView.kt", "package $BASE.ide.generation\nfun f() { DatamimicPlatform.getInstance().generation.boundTo(origin) }\n"),
+        )
+        assertEquals(listOf("ide/generation/Other.kt:2: DatamimicPlatform.getInstance().generation"), generationApiReads(apiReader))
     }
 
     @Test
@@ -97,6 +105,11 @@ class ModuleBoundaryTest {
     @Test
     fun `the IDE reaches the platform through the core services`() {
         assertEquals(emptyList<String>(), ideOffenders(sources()))
+    }
+
+    @Test
+    fun `only the Tasks view reads the generation API of the platform`() {
+        assertEquals(emptyList<String>(), generationApiReads(sources()))
     }
 
     @Test
@@ -200,12 +213,22 @@ class ModuleBoundaryTest {
         return result.sortedBy { it.first() }
     }
 
-    /** IDE code outside the composition root does not build the raw platform APIs, and no IDE code dispatches a task. */
+    /**
+     * IDE code outside the composition root does not name the feature API adapters or `ArtifactService`, and no IDE code
+     * dispatches a task. The Tasks view reads `DatamimicPlatform.generation` without naming its type (ADR 0007).
+     */
     private fun ideOffenders(sources: List<Source>): List<String> =
         sources.filter { it.module == "ide" }.flatMap { source ->
             val rules = if (source.path == compositionRoot) IDE_RULES.drop(1) else IDE_RULES
             rules.flatMap { rule -> matches(source, rule) }.sorted()
         }
+
+    /**
+     * `DatamimicPlatform.generation` is the raw `GenerationApi`. Other IDE code uses `generationService` and `artifacts`.
+     * The scan sees the call on `getInstance()` only, not a variable that holds the platform.
+     */
+    private fun generationApiReads(sources: List<Source>): List<String> =
+        sources.filter { it.module == "ide" && it.path !in generationApiReaders }.flatMap { matches(it, GENERATION_API_READ) }
 
     /** Only the Workspace uses its sync, saver, leases and known versions. Other modules use `WorkspaceSession`. */
     private fun workspacePartUses(sources: List<Source>): List<String> =
@@ -229,9 +252,11 @@ class ModuleBoundaryTest {
         // The first rule applies outside the composition root only.
         // WHY: `fun dispatch(` is not a call.
         val IDE_RULES = listOf(
-            Regex("""\b(WorkspaceApi|UploadTaskApi)\b"""),
+            Regex("""\b(WorkspaceApi|UploadTaskApi|GenerationApi|ArtifactService)\b"""),
             Regex("""\bPlatformSessionFence\b|(?<!fun )\.dispatch\("""),
         )
+
+        val GENERATION_API_READ = Regex("""DatamimicPlatform\.getInstance\(\)\s*\.generation\b""")
 
         // WHY: `kotlinx.coroutines.sync` is a package, not the sync property of a session.
         val WORKSPACE_PARTS = Regex("""\b(ProjectSync|FileSaver|LockService|FileBases)\b|(?<!coroutines)\.(sync|saver|locks|bases)\b""")

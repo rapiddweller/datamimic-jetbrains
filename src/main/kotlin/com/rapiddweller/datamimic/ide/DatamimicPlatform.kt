@@ -32,6 +32,7 @@ import com.rapiddweller.datamimic.core.ProjectsApi
 import com.rapiddweller.datamimic.core.SessionExpiredException
 import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.creation.CreationService
+import com.rapiddweller.datamimic.core.generation.ArtifactService
 import com.rapiddweller.datamimic.core.generation.GenerationApi
 import com.rapiddweller.datamimic.core.generation.GenerationService
 import com.rapiddweller.datamimic.core.lsp.LanguageBridge
@@ -46,6 +47,7 @@ import com.rapiddweller.datamimic.core.mcp.McpCredentialStore
 import com.rapiddweller.datamimic.core.mcp.McpInstructions
 import com.rapiddweller.datamimic.core.mcp.ProjectTokensApi
 import com.rapiddweller.datamimic.core.project.ProjectLifecycle
+import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.LocalEditor
 import com.rapiddweller.datamimic.core.workspace.LocksApi
 import com.rapiddweller.datamimic.core.workspace.UploadTaskApi
@@ -105,6 +107,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     val projects = ProjectsApi(transport)
     private val workspace = WorkspaceApi(transport)
     private val uploads = UploadTaskApi(transport)
+    /** For the Tasks view only. Other IDE code reaches generations through [generationService] and [artifacts]. */
     val generation = GenerationApi(transport)
     private val lsp = LspApi(transport)
     private val locks = LocksApi(transport)
@@ -145,6 +148,9 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
             ).notify(null)
         },
     )
+
+    /** The artifacts of [identity]'s project, on its platform. */
+    fun artifacts(identity: FolderIdentity) = ArtifactService(generation.boundTo(identity.origin), identity.projectId)
 
     private val stateFlow = MutableStateFlow<AuthState>(AuthState.Unknown)
     val state: StateFlow<AuthState> = stateFlow

@@ -61,15 +61,15 @@ class AgentConnectionTest {
                 if (fails) throw java.io.IOException("permission denied")
             }
         }
-        val reported = mutableListOf<List<String>>()
-        val cleanupConnection = AgentConnection(server("A"), cleanupFailed = { reported += it })
+        val cleanupConnection = AgentConnection(server("A"))
         cleanupConnection.publish(listOf(namedAgent("external", fails = false), namedAgent("Junie", fails = true)))
 
-        cleanupConnection.unregisterAgents()
-        cleanupConnection.unregisterAgents()
+        val remaining = cleanupConnection.unregisterAgents()
+        val second = cleanupConnection.unregisterAgents()
 
         assertEquals(listOf("unregister Junie", "unregister external"), events)
-        assertEquals(listOf(listOf("Junie: permission denied")), reported)
+        assertEquals(listOf(AgentFailure("Junie", "permission denied")), remaining)
+        assertEquals(emptyList<AgentFailure>(), second)
     }
 
     @Test
@@ -95,6 +95,20 @@ class AgentConnectionTest {
 
         assertEquals(listOf("register A", "register A"), events)
         assertEquals(listOf(false, true), completeSetups)
+    }
+
+    @Test
+    fun `an agent that is dropped from a publication and keeps its configuration is reported in the publication`() {
+        val stuck = object : McpAgent {
+            override val displayName = "Stuck"
+            override fun register(server: McpServer) = emptyList<String>()
+            override fun unregister() = throw java.io.IOException("permission denied")
+        }
+        connection.publish(listOf(stuck, agent))
+
+        val publication = connection.publish(listOf(agent))
+
+        assertEquals(listOf(AgentFailure("Stuck", "permission denied")), publication.unremoved)
     }
 
     @Test

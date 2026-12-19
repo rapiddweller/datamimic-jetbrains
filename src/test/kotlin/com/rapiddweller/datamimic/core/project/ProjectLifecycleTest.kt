@@ -8,6 +8,7 @@ import com.rapiddweller.datamimic.core.FakePlatform
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.SessionService
+import com.rapiddweller.datamimic.core.mcp.AgentFailure
 import com.rapiddweller.datamimic.core.mcp.GitIgnore
 import com.rapiddweller.datamimic.core.mcp.JunieAgent
 import com.rapiddweller.datamimic.core.mcp.McpAccess
@@ -70,7 +71,7 @@ class ProjectLifecycleTest {
 
     /** What happened, in order: token requests, agent registrations and removals, and the logout. */
     private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    private val cleanupFailures: MutableList<List<String>> = Collections.synchronizedList(mutableListOf())
+    private val cleanupFailures: MutableList<List<AgentFailure>> = Collections.synchronizedList(mutableListOf())
 
     private val lifecycle by lazy {
         ProjectLifecycle(
@@ -181,7 +182,7 @@ class ProjectLifecycleTest {
         assertFalse(Files.exists(config) && Files.readString(config).contains("Bearer"))
         awaitState(ProjectState.Inactive)
         assertNull(lifecycle.workspace("p1"))
-        assertEquals(emptyList<List<String>>(), cleanupFailures)
+        assertEquals(emptyList<List<AgentFailure>>(), cleanupFailures)
     }
 
     @Test
@@ -205,7 +206,7 @@ class ProjectLifecycleTest {
         runBlocking { lifecycle.activate(window) }
 
         assertEquals(listOf("token completeSetup=false", "register Junie", "unregister Junie"), events)
-        assertEquals(listOf(listOf("Junie: Junie configuration is read-only")), cleanupFailures)
+        assertEquals(listOf(listOf(AgentFailure("Junie", "Junie configuration is read-only"))), cleanupFailures)
         assertEquals("agent discovery failed", (window.reports.single() as ProjectEvent.ActivationFailed).message)
         awaitState(ProjectState.Inactive)
         assertNull(lifecycle.workspace("p1"))

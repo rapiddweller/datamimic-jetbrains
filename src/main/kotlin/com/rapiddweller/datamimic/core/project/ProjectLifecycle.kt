@@ -6,6 +6,7 @@ package com.rapiddweller.datamimic.core.project
 
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.mcp.AgentConnection
+import com.rapiddweller.datamimic.core.mcp.AgentFailure
 import com.rapiddweller.datamimic.core.mcp.McpAgent
 import com.rapiddweller.datamimic.core.mcp.McpRenewalSchedule
 import com.rapiddweller.datamimic.core.mcp.McpServer
@@ -112,8 +113,8 @@ class ProjectLifecycle(
     private val publishMcp: (identity: FolderIdentity, root: Path, completeSetup: Boolean, publish: (McpServer) -> Unit) -> McpServer,
     /** Ends the platform session. Returns false when the platform could not revoke it. */
     private val logout: () -> Boolean,
-    /** Receives one line for each agent configuration that the lifecycle could not remove. */
-    private val cleanupFailed: (failures: List<String>) -> Unit,
+    /** Receives each agent configuration that the lifecycle could not remove. It must not throw: the lifecycle ignores an exception. */
+    private val cleanupFailed: (failures: List<AgentFailure>) -> Unit,
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val lock = Any()
@@ -252,7 +253,7 @@ class ProjectLifecycle(
                 project.mutex.withLock {
                     project.renewal?.cancel()
                     project.schedule.reset()
-                    project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }
+                    project.connection?.let { report(withContext(Dispatchers.IO) { it.unregisterAgents() }) }
                     if (project.state.value == ProjectState.Active) project.state.value = ProjectState.Suspended
                 }
             }
@@ -358,6 +359,7 @@ class ProjectLifecycle(
         if (project.renewal !== self) project.renewal?.cancel()
         val publication = withContext(Dispatchers.IO) { connection.publish(window.agents()) }
         project.lastPublication = publication
+        report(publication.unremoved)
         project.state.value = ProjectState.Active
         val wait = project.schedule.next(publication)
         val event = ProjectEvent.Connected(session, publication, renewalStopped = wait == null && publication.failures.isNotEmpty())
@@ -377,7 +379,7 @@ class ProjectLifecycle(
         listOf(project.renewal, project.reconnect).forEach { if (it !== self) it?.cancel() }
         project.schedule.reset()
         project.state.value = ProjectState.Closing
-        project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }
+        project.connection?.let { report(withContext(Dispatchers.IO) { it.unregisterAgents() }) }
         project.connection = null
         project.lastPublication = null
         val drained = synchronized(lock) { shutdownWorkspaceLocked(project.projectId, release) }
@@ -390,6 +392,11 @@ class ProjectLifecycle(
             project.state.compareAndSet(ProjectState.Closing, ProjectState.Inactive)
         }
         return drained
+    }
+
+    /** A credential can stay on disk, so the user must learn it. A failing callback must not stop a close. */
+    private fun report(failures: List<AgentFailure>) {
+        if (failures.isNotEmpty()) runCatching { cleanupFailed(failures) }
     }
 
     private fun reconnectWhenDrained(project: Project) {
@@ -419,7 +426,6 @@ class ProjectLifecycle(
 
     private fun connection(identity: FolderIdentity, folder: ProjectFolder) = AgentConnection(
         server = { completeSetup, publish -> publishMcp(identity, folder.root, completeSetup, publish) },
-        cleanupFailed = cleanupFailed,
     )
 
     private fun project(projectId: String): Project = synchronized(lock) { projects.getOrPut(projectId) { Project(projectId) } }

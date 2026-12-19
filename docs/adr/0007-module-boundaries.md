@@ -33,15 +33,17 @@ the transport. All core modules can use them, but the IDE must not.
 | `core` (Platform and Session) | HTTP, WebSocket, wire format, error decoding, sign-in, session validity | `SessionService`: `current`, `login`, `logout`, `expire`. `AccountApi.me`. `ProjectsApi.list`. `parsePlatformInstant`, `DOWNLOAD_TIMEOUT`. | `PlatformOrigin`, `StoredSession`, `PlatformUser`, `PlatformProject`, `PlatformException`, `PlatformErrorCode`, `SessionExpiredException` |
 | `core/process` | External commands | `runCommand`, `findOnPath` | `CommandResult` |
 | `core/workspace` | Local files, sync, known versions, edit leases, conflicts, uploads | `WorkspaceSession`: `start`, `updates`, `tree`, `refreshTree`, `notice`, `localChanged`, `directoryCreated`, `deleted`, `moved`, `editorShown`, `editorHidden`, `isReadOnly`, `writeAccess`, `requestLease`, `takeOver`, `retryUpload`, `requestSync`, `syncNow`, `unsyncedFiles`, `usePlatformVersion`, `keepLocalVersion`, `restoreMissing`, `deleteMissing`, `isDownloaded`, `beginShutdown`, `dropLeases`. `ProjectFolder`. | `SyncResult`, `SyncIssue`, `WorkspaceUpdate`, `FileNotice`, `WriteAccess`, `UploadFailure`, `StreamState`, `OwnerRelation`, `FolderIdentity`, `FolderClaimException`, `LocalEditor`, `FileTemplate`, `EntryKind`, `UploadFileType`, `UploadStatus`, `DocumentRef` |
-| `core/mcp` | MCP credentials, token rotation, agent configuration, renewal timing | `McpAccess.publish`. `AgentConnection`: `publish`, `unregisterAgents` (Project only). `McpRenewalSchedule`. The agents `JunieAgent`, `AiAssistantAgent`, `ClaudeCodeAgent` and `GitIgnore`. `McpInstructions` (the platform guidance). | `McpAgent`, `McpGuidance`, `McpServer`, `Publication`, `McpCredentialStore`, `McpCredentialLock` |
-| `core/project` | Open, activate, suspend and close a project; the shared workspaces; the agent lifecycle | `ProjectLifecycle`: `state`, `workspace`, `workspaces`, `prepareOpen`, `abandonOpen`, `activate`, `deactivate`, `refreshAgents`, `signedIn`, `sessionExpired`, `signOut`, `closeAll`, `belongsToOtherPlatform`, `reopenAdmission`, `dispose` | `ProjectState`, `ProjectEvent`, `ProjectWindow`, `OpenPreparation` |
-| `core/generation` | Readiness, dispatch, task observation, stop, history, comments, artifacts, Operate | `GenerationService`: `prepare`, `start`. `GenerationRun`: `refresh`, `stop`, `stopState`, `artifacts`, `close`. `ArtifactService`: `list`, `download`, `operate`. `GenerationApi`: `boundTo`, `history`, `updateComment`. `artifactSaveTarget`, `generationErrorText`, `operateCommand`. | `GenerationReadiness`, `GenerationPreparation`, `GenerationStart`, `GenerationSnapshot`, `StopState`, `RunObservation`, `TaskType`, `TaskStatus`, `GenerationTask`, `TaskComment`, `TaskArtifact`, `PreviewContent`, `ArtifactDownload`, `OperateRequest`, `OperateResponse` |
+| `core/mcp` | MCP credentials, token rotation, agent configuration, renewal timing | `McpAccess.publish`. `AgentConnection`: `publish`, `unregisterAgents` (Project only). Both return the agents that keep a configuration as `AgentFailure`. `McpRenewalSchedule`. The agents `JunieAgent`, `AiAssistantAgent`, `ClaudeCodeAgent` and `GitIgnore`. `McpInstructions` (the platform guidance). | `McpAgent`, `McpGuidance`, `McpServer`, `Publication`, `AgentFailure`, `McpCredentialStore`, `McpCredentialLock` |
+| `core/project` | Open, activate, suspend and close a project; the shared workspaces; the agent lifecycle; the report of agent configurations that remain | `ProjectLifecycle`: `state`, `workspace`, `workspaces`, `prepareOpen`, `abandonOpen`, `activate`, `deactivate`, `refreshAgents`, `signedIn`, `sessionExpired`, `signOut`, `closeAll`, `belongsToOtherPlatform`, `reopenAdmission`, `dispose` | `ProjectState`, `ProjectEvent`, `ProjectWindow`, `OpenPreparation` |
+| `core/generation` | Readiness, dispatch, task observation, stop, history, comments, artifacts, Operate | `GenerationService`: `prepare`, `start`. `GenerationRun`: `refresh`, `stop`, `stopState`, `artifacts`, `close`. `ArtifactService`: `list`, `download`, `operate`. `GenerationApi`: `boundTo`, `history`, `updateComment`. `artifactSaveTarget`, `generationErrorText`, `operateCommand`. | `GenerationReadiness`, `BlockReason`, `GenerationPreparation`, `GenerationStart`, `GenerationSnapshot`, `StopState`, `RunObservation`, `TaskType`, `TaskStatus`, `GenerationTask`, `TaskComment`, `TaskArtifact`, `PreviewContent`, `ArtifactDownload`, `OperateRequest`, `OperateResponse` |
 | `core/creation` | Flow definitions (Container), requests and the creation process (Street) | `CreationService`: `templates`, `prepare`, `create`, `pullCreated`. `templateFlows`, `modelFlows`, `migrationFlows` (composition roots only). `withEmbeddedFiles`. Street checks for the Truck: `targetPaths`, `nameProblem`, `sourceProblem`, `embeddedProblem`. | `CreationFlow`, `Field`, `Choice`, `TextInput`, `FileInput`, `CreationRequest`, `CreationPreparation`, `CreationResult`, `FailureReason`, `CreatedFile` |
 | `core/lsp` | Language server connection, URI mapping, bridge, retries | `LanguageService`: `state`, `follow`, `reconnect`, `setEnabled`, `close`. `DocumentUris`. | `LanguageState`, `LanguageEndpoint`, `LanguagePlatform`, `LanguageBridge`, `LspLink` |
 | `ide` | Actions, dialogs, views, host events, host adapters, composition | Not a library. `ide/DatamimicPlatform.kt` is the composition root. | Not applicable |
 
 The composition root builds the platform API adapters (`WorkspaceApi`, `UploadTaskApi`, `LocksApi`, `GenerationApi`,
-`LspApi`, `LspBridge`, `ProjectTokensApi`) and gives them to the core services. No other IDE file builds them.
+`LspApi`, `LspBridge`, `ProjectTokensApi`) and gives them to the core services. It also builds `ArtifactService`
+(`DatamimicPlatform.artifacts`). No other IDE file builds them. The Tasks view reads `DatamimicPlatform.generation`
+without naming its type.
 
 ### Allowed dependencies
 
@@ -78,8 +80,9 @@ flowchart TD
 2. No module uses the `internal` declarations of another module.
 3. Each module depends only on the modules in the diagram above.
 4. The module dependency graph has no cycles. The package dependency graph also has no cycles.
-5. The IDE does not use `WorkspaceApi` or `UploadTaskApi` outside the composition root. It does not use
-   `PlatformSessionFence` or `dispatch`.
+5. The IDE does not use `WorkspaceApi`, `UploadTaskApi`, `GenerationApi` or `ArtifactService` outside the composition
+   root. It does not use `PlatformSessionFence` or `dispatch`. Only the composition root and `GenerationTasksView` read
+   `DatamimicPlatform.getInstance().generation`.
 6. No code outside `core/workspace` uses the Workspace parts `ProjectSync`, `FileSaver`, `LockService` and `FileBases`,
    or the `sync`, `saver`, `locks` and `bases` properties of a session.
 
@@ -124,6 +127,32 @@ The result differs from the target of #81 in these points:
 | `ProjectCatalog.listProjects` | `ProjectsApi.list` | One implementation is sufficient. |
 | `McpService` | `McpAccess`, `AgentConnection` and `ProjectLifecycle` | WP4 put the agent lifecycle in `ProjectLifecycle`. |
 | Folders `core/platform`, `core/session`, `api/`, `model/`, `internal/` | `core` holds Platform and Session. Kotlin `internal` marks the private parts. | Small modules stay simple. |
+| `SyncResult`: Complete, Partial, Failed. `SyncIssue`: Conflict, Unsaved, MissingLocally, VersionUnknown, Unsyncable, UploadFailed | `SyncResult`: Completed, CompletedWithIssues, NotFinished (timeout or cancelled). `SyncIssue`: Conflict, UnconfirmedUpload, MissingLocally, NotSyncable, Failed. | The code uses the names that exist. They carry the same facts. |
+| A failed sync blocks generation | A sync that throws, times out or is cancelled blocks it, each with its own `BlockReason`. A `SyncIssue.Failed` file does not block: the user can confirm the run, and the dialog names the file and the error. | The pass ran to the end. The user decides about the named files. |
+| `RemovalResult` for each agent | `AgentFailure` lists only the agents that kept a configuration. A removal that succeeds or finds nothing returns no value. | No consumer needs the other results. |
+| Typed agent failures in `Publication` | `Publication.failures` and `warnings` are text lines. Only `unremoved` is typed. | The notification only shows them. |
+| Value types `ProjectId`, `AccountId`, `TaskId`, `SessionRevision`, `ProjectRef`, `SessionIdentity`, `ProjectScope`, `WorkspaceRef` | Not built. IDs are `String`. `FolderIdentity` and `StoredSession` carry the identity. `PlatformSessionFence` compares a `StoredSession`. | A session is one value, and a stale result fails against it. |
+| `SessionState` and the target operations of `SessionService` | Not built. `current()` returns `StoredSession?`. | Null means "signed out". |
+| `FileChange`, `FileState`, `WorkspaceSession.resolve` | Not built. `WorkspaceSession` has 26 public members (25 functions and `updates`), one for each change and decision. | Each caller needs one change. |
+| `GenerationDecision` | No type. `start(..., confirmed: Boolean)` takes the decision. `GenerationPreparation.accepted` holds the accepted issues. | The only decision is "accept these issues". |
+| `AgentState` | No type. `Publication` and `ProjectState` carry the state. | No view needs more. |
+
+## Triggers for later refactoring
+
+Each change below needs a concrete event. Without the event, do not make the change.
+
+| Change | Trigger |
+|---|---|
+| Move `history` and `updateComment` to `GenerationService` | A second view needs the history, or the platform adds a rule (for example a permission check) to these calls. |
+| Block a run on a `SyncIssue.Failed` file | A user runs a generation on stale files after a failed sync, or the platform gives an atomic snapshot that makes the check exact. |
+| Add `ProjectId` and `TaskId` | A bug swaps a project ID and a task ID. |
+| Add `FileChange` | A new file event needs the same handling in more than one place. |
+| Type `Publication.failures` and `warnings` | The IDE must act for one agent, for example a retry button for it. |
+| Add `RemovalResult` with `Removed` and `AlreadyAbsent` | A consumer must tell "removed" from "nothing to remove". |
+| Split `ide` into feature modules in the scan | A third forwarding interface like `ToolWindowGeneration` is necessary to avoid a package cycle. |
+| Replace the text scan with Konsist or ArchKeel | A violation passes the scan and is found in review, or ArchKeel can analyze Kotlin. |
+| Gradle subprojects for `core` | A second host (not JetBrains) reuses `core`, or a violation of the scan reaches the main branch more than once. |
+| Check the MCP role at once, not at the next publication | The platform reports a permission change, or it changes the role of an existing token (#82). |
 
 ## Known limits
 

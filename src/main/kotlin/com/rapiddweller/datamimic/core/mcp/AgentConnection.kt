@@ -10,13 +10,22 @@ import java.time.Clock
 import java.time.Duration
 import java.util.concurrent.CancellationException
 
-/** Outcome of pointing the agents at a project, for the notification the user sees. */
+/** An agent whose configuration removal failed. The configuration can still hold a valid project token. */
+data class AgentFailure(val agent: String, val reason: String) {
+    override fun toString() = "$agent: $reason"
+}
+
+/**
+ * Outcome of pointing the agents at a project, for the notification the user sees.
+ * [unremoved] lists the agents that [AgentConnection.publish] dropped but could not clean up.
+ */
 class Publication(
     val server: McpServer?,
     val connected: List<String>,
     val failures: List<String>,
     val warnings: List<String> = emptyList(),
     val retryable: Boolean = false,
+    val unremoved: List<AgentFailure> = emptyList(),
 )
 
 /**
@@ -50,8 +59,6 @@ class McpRenewalSchedule(private val clock: Clock = Clock.systemUTC()) {
 class AgentConnection(
     /** Gets a valid project token and runs `publish` with it. `completeSetup = false` keeps the previous token. */
     private val server: (completeSetup: Boolean, publish: (McpServer) -> Unit) -> McpServer,
-    /** Receives one line for each agent whose configuration removal failed. The configuration can still hold a valid token. */
-    private val cleanupFailed: (failures: List<String>) -> Unit = {},
 ) {
     private var registeredAgents = emptyList<McpAgent>()
 
@@ -62,9 +69,9 @@ class AgentConnection(
     @Synchronized
     fun publish(agents: List<McpAgent>, completeSetup: Boolean = true): Publication {
         val removedAgents = registeredAgents.filter { registered -> agents.none { it.displayName == registered.displayName } }
-        unregister(removedAgents)
+        val unremoved = unregister(removedAgents)
         registeredAgents = registeredAgents - removedAgents.toSet()
-        if (agents.isEmpty()) return Publication(null, emptyList(), emptyList())
+        if (agents.isEmpty()) return Publication(null, emptyList(), emptyList(), unremoved = unremoved)
         var outcomes = emptyMap<McpAgent, Result<List<String>>>()
         var agentFailures = emptyList<String>()
         val current = try {
@@ -82,38 +89,40 @@ class AgentConnection(
             // WHY: a local agent failure is often temporary. The schedule limits the retries, so a permanent failure stops.
             return Publication(null, outcomes.filterValues { it.isSuccess }.keys.map(McpAgent::displayName), agentFailures,
                 outcomes.flatMap { (agent, outcome) -> outcome.getOrNull().orEmpty().map { "${agent.displayName}: $it" } },
-                retryable = true)
+                retryable = true, unremoved = unremoved)
         } catch (e: Exception) {
             return Publication(null, emptyList(), listOf("MCP setup: ${e.message ?: e.javaClass.simpleName}"), retryable =
                 e is IOException || e is McpCredentialLockTimeout ||
-                    (e is PlatformException && (e.status in listOf(408, 429) || e.status >= 500)))
+                    (e is PlatformException && (e.status in listOf(408, 429) || e.status >= 500)), unremoved = unremoved)
         }
         return Publication(current, outcomes.keys.map(McpAgent::displayName), emptyList(),
-            outcomes.flatMap { (agent, outcome) -> outcome.getOrNull().orEmpty().map { "${agent.displayName}: $it" } })
+            outcomes.flatMap { (agent, outcome) -> outcome.getOrNull().orEmpty().map { "${agent.displayName}: $it" } },
+            unremoved = unremoved)
     }
 
-    /** Removes every registration, for example when the project closes or the session expires. */
+    /**
+     * Removes every registration, for example when the project closes or the session expires. Returns the agents that
+     * still have a configuration.
+     */
     @Synchronized
-    fun unregisterAgents() {
-        if (registeredAgents.isEmpty()) return
+    fun unregisterAgents(): List<AgentFailure> {
+        if (registeredAgents.isEmpty()) return emptyList()
         // WHY: unwind registrations so fast local credential files disappear before slower external CLIs run.
         val agents = registeredAgents.asReversed()
         registeredAgents = emptyList()
-        unregister(agents)
+        return unregister(agents)
     }
 
-    /** Tries each agent once and continues after a failure. Disconnect does not revoke the token, so it reports failures. */
-    private fun unregister(agents: List<McpAgent>) {
-        val failures = agents.mapNotNull { agent ->
+    /** Tries each agent once and continues after a failure. Disconnect does not revoke the token, so a failure must reach the user. */
+    private fun unregister(agents: List<McpAgent>): List<AgentFailure> =
+        agents.mapNotNull { agent ->
             try {
                 agent.unregister()
                 null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                "${agent.displayName}: ${e.message ?: e.javaClass.simpleName}"
+                AgentFailure(agent.displayName, e.message ?: e.javaClass.simpleName)
             }
         }
-        if (failures.isNotEmpty()) runCatching { cleanupFailed(failures) }
-    }
 }

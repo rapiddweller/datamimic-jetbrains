@@ -132,12 +132,10 @@ class GenerationServiceTest {
         for (reason in SyncResult.Reason.entries) {
             val preparation = prepare(files(SyncResult.NotFinished(reason)))
 
-            val blocked = preparation.readiness as GenerationReadiness.Blocked
-            assertTrue(blocked.reason, blocked.reason.isNotBlank())
             assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         }
-        assertTrue((prepare(files(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT))).readiness as GenerationReadiness.Blocked).reason.contains("60 s"))
-        assertTrue((prepare(files(SyncResult.NotFinished(SyncResult.Reason.CANCELLED))).readiness as GenerationReadiness.Blocked).reason.contains("project closed"))
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_TIMEOUT, "60"), prepare(files(SyncResult.NotFinished(SyncResult.Reason.TIMEOUT))).readiness)
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_CANCELLED), prepare(files(SyncResult.NotFinished(SyncResult.Reason.CANCELLED))).readiness)
         assertTrue(platform.generationRequests.isEmpty())
     }
 
@@ -145,7 +143,7 @@ class GenerationServiceTest {
     fun `an unreachable platform blocks the run with the error message`() {
         val preparation = prepare(FakeFiles({ throw IOException("Connection refused") }))
 
-        assertTrue((preparation.readiness as GenerationReadiness.Blocked).reason.contains("Connection refused"))
+        assertEquals(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "Connection refused"), preparation.readiness)
         assertThrows(IllegalArgumentException::class.java) { start(preparation, confirmed = true) }
         assertTrue(platform.generationRequests.isEmpty())
     }
@@ -154,7 +152,8 @@ class GenerationServiceTest {
     fun `a network error tells the user that the platform cannot be reached`() {
         val offline = prepare(FakeFiles({ throw ConnectException() })).readiness as GenerationReadiness.Blocked
 
-        assertTrue(offline.reason, offline.reason.endsWith("The platform cannot be reached. Check the network connection, then try again."))
+        assertEquals(BlockReason.SYNC_FAILED, offline.reason)
+        assertEquals("The platform cannot be reached. Check the network connection, then try again.", offline.detail)
         assertEquals(generationErrorText(UnknownHostException("platform")), generationErrorText(ConnectException()))
         // WHY: a local file error is also an IOException, but the network is not the cause.
         assertEquals("model/a.xml", generationErrorText(AccessDeniedException("model/a.xml")))
@@ -171,7 +170,7 @@ class GenerationServiceTest {
         session = null
         val files = files(SyncResult.Completed)
 
-        assertTrue(prepare(files).readiness is GenerationReadiness.Blocked)
+        assertEquals(GenerationReadiness.Blocked(BlockReason.NOT_SIGNED_IN), prepare(files).readiness)
         assertEquals(0, files.syncs)
     }
 
