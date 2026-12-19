@@ -131,6 +131,11 @@ The result differs from the target of #81 in these points:
 | A failed sync blocks generation | A sync that throws, times out or is cancelled blocks it, each with its own `BlockReason`. A `SyncIssue.Failed` file does not block: the user can confirm the run, and the dialog names the file and the error. | The pass ran to the end. The user decides about the named files. |
 | `RemovalResult` for each agent | `AgentFailure` lists only the agents that kept a configuration. A removal that succeeds or finds nothing returns no value. | No consumer needs the other results. |
 | Typed agent failures in `Publication` | `Publication.failures` and `warnings` are text lines. Only `unremoved` is typed. | The notification only shows them. |
+| Value types `ProjectId`, `AccountId`, `TaskId`, `SessionRevision`, `ProjectRef`, `SessionIdentity`, `ProjectScope`, `WorkspaceRef` | Not built. A project ID and a task ID are `String`. `FolderIdentity` (origin, project ID, project name) and `StoredSession` (origin, session ID) carry the identity. `PlatformSessionFence` and `SessionService.publishIfCurrent` compare a `StoredSession` with the current one. | A session is one value, and a stale result fails against it. A second wrapper adds no check today. |
+| `SessionState` and the target operations of `SessionService` (`state`, `signIn`, `signOut`, `requireSession`) | Not built. `SessionService.current()` returns `StoredSession?`. `login`, `logout` and `expire` are the operations. The IDE keeps `AuthState` in `DatamimicPlatform`. | Null already means "signed out". The IDE needs `AuthState` for its views only. |
+| `FileChange`, `FileState` and `WorkspaceSession.resolve` | Not built. `WorkspaceSession` has 26 public members: 25 functions and the `updates` flow. One function stands for each change (`localChanged`, `directoryCreated`, `deleted`, `moved`). The file state comes from `notice` and `writeAccess`. `usePlatformVersion`, `keepLocalVersion`, `restoreMissing` and `deleteMissing` replace `resolve`. | Each caller needs one change. A shared event type has no second consumer. |
+| `GenerationDecision` | No type. `GenerationService.start(preparation, taskType, confirmed)` receives the decision as a `Boolean`. The preparation holds the accepted issues (`GenerationPreparation.accepted`). `start` returns `Stale` when a file has a new issue that the user did not accept. | The only decision is "accept these issues". The preparation already binds it to the files. |
+| `AgentState` | No type. `Publication` (connected agents, failures, warnings, `unremoved`) and `ProjectState` carry the state. | No view shows an agent state over time. |
 
 ## Triggers for later refactoring
 
@@ -140,6 +145,8 @@ Each change below needs a concrete event. Without the event, do not make the cha
 |---|---|
 | Move `history` and `updateComment` to `GenerationService` | A second view needs the history, or the platform adds a rule (for example a permission check) to these calls. |
 | Block a run on a `SyncIssue.Failed` file | A user runs a generation on stale files after a failed sync, or the platform gives an atomic snapshot that makes the check exact. |
+| Add `ProjectId` and `TaskId` | A bug swaps a project ID and a task ID. |
+| Add `FileChange` | A new file event needs the same handling in more than one place. |
 | Type `Publication.failures` and `warnings` | The IDE must act for one agent, for example a retry button for it. |
 | Add `RemovalResult` with `Removed` and `AlreadyAbsent` | A consumer must tell "removed" from "nothing to remove". |
 | Split `ide` into feature modules in the scan | A third forwarding interface like `ToolWindowGeneration` is necessary to avoid a package cycle. |
