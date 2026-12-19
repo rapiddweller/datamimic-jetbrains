@@ -81,7 +81,8 @@ flowchart TD
 3. Each module depends only on the modules in the diagram above.
 4. The module dependency graph has no cycles. The package dependency graph also has no cycles.
 5. The IDE does not use `WorkspaceApi`, `UploadTaskApi`, `GenerationApi` or `ArtifactService` outside the composition
-   root. It does not use `PlatformSessionFence` or `dispatch`.
+   root. It does not use `PlatformSessionFence` or `dispatch`. Only the composition root and `GenerationTasksView` read
+   `DatamimicPlatform.getInstance().generation`.
 6. No code outside `core/workspace` uses the Workspace parts `ProjectSync`, `FileSaver`, `LockService` and `FileBases`,
    or the `sync`, `saver`, `locks` and `bases` properties of a session.
 
