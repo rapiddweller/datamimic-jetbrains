@@ -6,6 +6,7 @@ package com.rapiddweller.datamimic.core.project
 
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.mcp.AgentConnection
+import com.rapiddweller.datamimic.core.mcp.AgentFailure
 import com.rapiddweller.datamimic.core.mcp.McpAgent
 import com.rapiddweller.datamimic.core.mcp.McpRenewalSchedule
 import com.rapiddweller.datamimic.core.mcp.McpServer
@@ -26,6 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -112,8 +114,11 @@ class ProjectLifecycle(
     private val publishMcp: (identity: FolderIdentity, root: Path, completeSetup: Boolean, publish: (McpServer) -> Unit) -> McpServer,
     /** Ends the platform session. Returns false when the platform could not revoke it. */
     private val logout: () -> Boolean,
-    /** Receives one line for each agent configuration that the lifecycle could not remove. */
-    private val cleanupFailed: (failures: List<String>) -> Unit,
+    /**
+     * Receives each agent configuration that the lifecycle could not remove. If it throws, the lifecycle first finishes
+     * its state update and the drain of the workspace. Then it rethrows the exception to its caller or scope.
+     */
+    private val cleanupFailed: (failures: List<AgentFailure>) -> Unit,
     private val clock: Clock = Clock.systemUTC(),
 ) {
     private val lock = Any()
@@ -175,7 +180,7 @@ class ProjectLifecycle(
                 prepared = true
                 OpenPreparation.Prepared(unconfirmed, publication.failures + publication.warnings)
             } finally {
-                if (!prepared) withContext(NonCancellable) { closeLocked(project, release = true)?.await() }
+                if (!prepared) withContext(NonCancellable) { closeAndDrainLocked(project) }
             }
         }
     }
@@ -184,7 +189,7 @@ class ProjectLifecycle(
     suspend fun abandonOpen(projectId: String): Unit = withContext(NonCancellable) {
         val project = project(projectId)
         project.mutex.withLock {
-            if (project.state.value == ProjectState.Prepared && !hasWindows(project)) closeLocked(project, release = true)?.await()
+            if (project.state.value == ProjectState.Prepared && !hasWindows(project)) closeAndDrainLocked(project)
         }
     }
 
@@ -218,7 +223,7 @@ class ProjectLifecycle(
             // WHY: a late second call for a window that already left must not end a later preparation.
             if (hasWindows(project) || state == ProjectState.Inactive || state == ProjectState.Preparing) return@withLock
             if (state == ProjectState.Prepared && !removed) return@withLock
-            withContext(NonCancellable) { closeLocked(project, release = true) }
+            withContext(NonCancellable) { report(closeLocked(project, release = true).unremoved) }
         }
     }
 
@@ -226,7 +231,7 @@ class ProjectLifecycle(
     fun refreshAgents(projectId: String): Job = scope.launch {
         val project = project(projectId)
         project.mutex.withLock {
-            if (project.state.value == ProjectState.Active) owner(project)?.let { publishLocked(project, it) }
+            if (project.state.value == ProjectState.Active) owner(project)?.let { report(publishLocked(project, it)) }
         }
     }
 
@@ -248,14 +253,19 @@ class ProjectLifecycle(
         signedIn = null
         registry.values().forEach(WorkspaceSession::dropLeases)
         return scope.launch {
-            for (project in projects()) launch {
-                project.mutex.withLock {
-                    project.renewal?.cancel()
-                    project.schedule.reset()
-                    project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }
-                    if (project.state.value == ProjectState.Active) project.state.value = ProjectState.Suspended
+            // WHY: a failing report must not cancel the other projects, so the report comes after all of them.
+            val unremoved = projects().map { project ->
+                async {
+                    project.mutex.withLock {
+                        project.renewal?.cancel()
+                        project.schedule.reset()
+                        val unremoved = project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }.orEmpty()
+                        if (project.state.value == ProjectState.Active) project.state.value = ProjectState.Suspended
+                        unremoved
+                    }
                 }
-            }
+            }.awaitAll().flatten()
+            report(unremoved)
         }
     }
 
@@ -273,9 +283,10 @@ class ProjectLifecycle(
             registry.closeAdmission()
             preparing.forEach { shutdownWorkspaceLocked(it.projectId, release = true) }
         }
-        val drains = projects().mapNotNull { project -> project.mutex.withLock { closeLocked(project, release = true) } }
+        val closed = projects().map { project -> project.mutex.withLock { closeLocked(project, release = true) } }
         synchronized(lock) { workspacesOrigin = null }
-        drains.forEach { runCatching { it.await() } }
+        closed.forEach { runCatching { it.drain?.await() } }
+        report(closed.flatMap { it.unremoved })
     }
 
     /** Admits workspaces again after a [closeAll] that did not lead to a sign-in. */
@@ -333,7 +344,7 @@ class ProjectLifecycle(
             return false
         }
         if (project.connection == null) project.connection = connection(window.identity, window.folder)
-        try {
+        val unremoved = try {
             publishLocked(project, window)
         } catch (e: CancellationException) {
             failLocked(project)
@@ -343,17 +354,19 @@ class ProjectLifecycle(
             window.report(ProjectEvent.ActivationFailed(e.message ?: e.javaClass.simpleName))
             return false
         }
+        report(unremoved)
         return true
     }
 
     /** Activation failed: removes each registration that it wrote, Junie of [prepareOpen] included, and the workspace. */
     private suspend fun failLocked(project: Project) {
-        withContext(NonCancellable) { closeLocked(project, release = true) }
+        withContext(NonCancellable) { report(closeLocked(project, release = true).unremoved) }
     }
 
-    private suspend fun publishLocked(project: Project, window: ProjectWindow) {
-        val connection = project.connection ?: return
-        val session = registry.value(project.projectId) ?: return
+    /** Publishes to the agents. Returns the agents that it dropped but could not clean up; the caller reports them. */
+    private suspend fun publishLocked(project: Project, window: ProjectWindow): List<AgentFailure> {
+        val connection = project.connection ?: return emptyList()
+        val session = registry.value(project.projectId) ?: return emptyList()
         val self = currentCoroutineContext()[Job]
         if (project.renewal !== self) project.renewal?.cancel()
         val publication = withContext(Dispatchers.IO) { connection.publish(window.agents()) }
@@ -362,34 +375,53 @@ class ProjectLifecycle(
         val wait = project.schedule.next(publication)
         val event = ProjectEvent.Connected(session, publication, renewalStopped = wait == null && publication.failures.isNotEmpty())
         windows(project).forEach { it.report(event) }
-        if (wait == null) return
-        project.renewal = scope.launch {
-            delay(wait.toMillis())
-            project.mutex.withLock {
-                if (project.state.value == ProjectState.Active) owner(project)?.let { publishLocked(project, it) }
+        if (wait != null) {
+            project.renewal = scope.launch {
+                delay(wait.toMillis())
+                project.mutex.withLock {
+                    if (project.state.value == ProjectState.Active) owner(project)?.let { report(publishLocked(project, it)) }
+                }
             }
+        }
+        return publication.unremoved
+    }
+
+    /** The outcome of [closeLocked]: the end of the drain, or null without a workspace, and the agents that kept a configuration. */
+    private class Closed(val drain: Deferred<Unit>?, val unremoved: List<AgentFailure>)
+
+    /** Closes the project, waits for the drain, and only then reports the agents that kept a configuration. */
+    private suspend fun closeAndDrainLocked(project: Project) {
+        val closed = closeLocked(project, release = true)
+        try {
+            closed.drain?.await()
+        } finally {
+            report(closed.unremoved)
         }
     }
 
-    /** Removes the agents, then begins to give the workspace back. Returns the end of the drain, or null without a workspace. */
-    private suspend fun closeLocked(project: Project, release: Boolean): Deferred<Unit>? {
+    private fun report(unremoved: List<AgentFailure>) {
+        if (unremoved.isNotEmpty()) cleanupFailed(unremoved)
+    }
+
+    /** Removes the agents, then begins to give the workspace back. */
+    private suspend fun closeLocked(project: Project, release: Boolean): Closed {
         val self = currentCoroutineContext()[Job]
         listOf(project.renewal, project.reconnect).forEach { if (it !== self) it?.cancel() }
         project.schedule.reset()
         project.state.value = ProjectState.Closing
-        project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }
+        val unremoved = project.connection?.let { withContext(Dispatchers.IO) { it.unregisterAgents() } }.orEmpty()
         project.connection = null
         project.lastPublication = null
         val drained = synchronized(lock) { shutdownWorkspaceLocked(project.projectId, release) }
         if (drained == null) {
             project.state.value = ProjectState.Inactive
-            return null
+            return Closed(null, unremoved)
         }
         teardownScope.launch {
             runCatching { drained.await() }
             project.state.compareAndSet(ProjectState.Closing, ProjectState.Inactive)
         }
-        return drained
+        return Closed(drained, unremoved)
     }
 
     private fun reconnectWhenDrained(project: Project) {
@@ -419,7 +451,6 @@ class ProjectLifecycle(
 
     private fun connection(identity: FolderIdentity, folder: ProjectFolder) = AgentConnection(
         server = { completeSetup, publish -> publishMcp(identity, folder.root, completeSetup, publish) },
-        cleanupFailed = cleanupFailed,
     )
 
     private fun project(projectId: String): Project = synchronized(lock) { projects.getOrPut(projectId) { Project(projectId) } }

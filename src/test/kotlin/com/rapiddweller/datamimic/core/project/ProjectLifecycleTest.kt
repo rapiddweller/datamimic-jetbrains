@@ -8,6 +8,7 @@ import com.rapiddweller.datamimic.core.FakePlatform
 import com.rapiddweller.datamimic.core.PlatformHttp
 import com.rapiddweller.datamimic.core.PlatformOrigin
 import com.rapiddweller.datamimic.core.SessionService
+import com.rapiddweller.datamimic.core.mcp.AgentFailure
 import com.rapiddweller.datamimic.core.mcp.GitIgnore
 import com.rapiddweller.datamimic.core.mcp.JunieAgent
 import com.rapiddweller.datamimic.core.mcp.McpAccess
@@ -37,6 +38,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -70,7 +72,8 @@ class ProjectLifecycleTest {
 
     /** What happened, in order: token requests, agent registrations and removals, and the logout. */
     private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
-    private val cleanupFailures: MutableList<List<String>> = Collections.synchronizedList(mutableListOf())
+    private val cleanupFailures: MutableList<List<AgentFailure>> = Collections.synchronizedList(mutableListOf())
+    private var reportFailure: RuntimeException? = null
 
     private val lifecycle by lazy {
         ProjectLifecycle(
@@ -86,7 +89,10 @@ class ProjectLifecycleTest {
                 events += "logout"
                 sessions.logout()
             },
-            cleanupFailed = { cleanupFailures += it },
+            cleanupFailed = {
+                cleanupFailures += it
+                reportFailure?.let { failure -> throw failure }
+            },
         )
     }
 
@@ -181,7 +187,7 @@ class ProjectLifecycleTest {
         assertFalse(Files.exists(config) && Files.readString(config).contains("Bearer"))
         awaitState(ProjectState.Inactive)
         assertNull(lifecycle.workspace("p1"))
-        assertEquals(emptyList<List<String>>(), cleanupFailures)
+        assertEquals(emptyList<List<AgentFailure>>(), cleanupFailures)
     }
 
     @Test
@@ -205,10 +211,23 @@ class ProjectLifecycleTest {
         runBlocking { lifecycle.activate(window) }
 
         assertEquals(listOf("token completeSetup=false", "register Junie", "unregister Junie"), events)
-        assertEquals(listOf(listOf("Junie: Junie configuration is read-only")), cleanupFailures)
+        assertEquals(listOf(listOf(AgentFailure("Junie", "Junie configuration is read-only"))), cleanupFailures)
         assertEquals("agent discovery failed", (window.reports.single() as ProjectEvent.ActivationFailed).message)
         awaitState(ProjectState.Inactive)
         assertNull(lifecycle.workspace("p1"))
+    }
+
+    @Test
+    fun `a throwing report callback does not stop the close - state and drain finish first, then the exception reaches the caller`() {
+        runBlocking { lifecycle.prepareOpen(identity, folder, Agent("Junie", failUnregister = true)) }
+        reportFailure = IllegalStateException("notification failed")
+
+        val thrown = assertThrows(IllegalStateException::class.java) { runBlocking { lifecycle.closeAll() } }
+
+        assertEquals("notification failed", thrown.message)
+        assertEquals(ProjectState.Inactive, lifecycle.state("p1").value)
+        assertNull(lifecycle.workspace("p1"))
+        assertEquals(listOf(listOf(AgentFailure("Junie", "Junie configuration is read-only"))), cleanupFailures)
     }
 
     @Test
