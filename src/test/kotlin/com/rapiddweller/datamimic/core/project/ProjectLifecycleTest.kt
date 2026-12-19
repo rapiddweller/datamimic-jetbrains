@@ -171,7 +171,7 @@ class ProjectLifecycleTest {
     @Test
     fun `open, then the IDE does not open the window - the Junie configuration and the workspace go away`() {
         val root = folder.root
-        val junie = JunieAgent(root, GitIgnore(root, null))
+        val junie = JunieAgent(root, GitIgnore(root, null), { "Platform guidance." })
         runBlocking { lifecycle.prepareOpen(identity, folder, junie) }
         val config = root.resolve(".junie/mcp/mcp.json")
         assertTrue(Files.readString(config).contains("Bearer secret-1"))

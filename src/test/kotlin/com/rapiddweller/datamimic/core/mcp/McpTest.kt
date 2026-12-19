@@ -61,6 +61,24 @@ class McpTest {
     private fun McpAccess.server(origin: com.rapiddweller.datamimic.core.PlatformOrigin, projectId: String): McpServer =
         publish(origin, projectId, "folder-a") {}
 
+    private val guidance = McpGuidance { PLATFORM_INSTRUCTIONS }
+
+    private fun junie(
+        projectDir: Path,
+        git: GitIgnore,
+        managedServer: McpServer? = null,
+        filesChanged: () -> Unit = {},
+        guidance: McpGuidance = this.guidance,
+    ) = JunieAgent(projectDir, git, guidance, managedServer, filesChanged)
+
+    private fun aiAssistant(
+        projectDir: Path,
+        git: GitIgnore,
+        managedServer: McpServer? = null,
+        filesChanged: () -> Unit = {},
+        guidance: McpGuidance = this.guidance,
+    ) = AiAssistantAgent(projectDir, git, guidance, managedServer, filesChanged)
+
     @Before
     fun signIn() {
         sessions.login(platform.origin, "ada@example.com", "secret")
@@ -358,7 +376,7 @@ class McpTest {
             writeText("""{"mcpServers":{"github":{"command":"docker"}},"other":true}""")
         }
         val rootGuidance = File(projectDir, "AGENTS.md").apply { writeText("user root guidance\n") }
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
 
         agent.register(server("https://dm.example/mcp"))
         agent.register(server("https://dm.example/mcp"))
@@ -378,20 +396,9 @@ class McpTest {
         )
         if (!isWindows()) assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(config.toPath())))
         val routing = File(projectDir, ".junie/rules/datamimic.md").readText()
-        assertTrue(routing.contains("only the available `datamimic_*` MCP tools"))
+        assertEquals(EXPECTED_GUIDANCE, routing)
         assertTrue(routing.contains("Never start data generation"))
-        assertTrue(routing.contains("explicit user action"))
-        assertTrue(routing.contains("DATAMIMIC Generation Run configuration"))
         assertTrue(routing.contains("sign in or reconnect"))
-        assertTrue(routing.contains("or a subagent"))
-        assertTrue(routing.contains("canonical DM JSON"))
-        assertTrue(routing.contains("one outer CompileModelRequest"))
-        assertTrue(routing.contains("bounded authoring dry run"))
-        assertTrue(routing.contains("there is no separate dry-run tool"))
-        assertTrue(routing.contains("poll only with datamimic_get_authoring_execution"))
-        assertTrue(routing.contains("Commit only a Ready execution"))
-        assertTrue(routing.contains("calling datamimic_commit_model"))
-        assertTrue(routing.contains("After every create or update"))
         assertEquals("user root guidance\n", rootGuidance.readText())
 
         assertEquals(setOf("github", "datamimic-platform"), json.parseToJsonElement(config.readText()).jsonObject.getValue("mcpServers").jsonObject.keys)
@@ -401,7 +408,7 @@ class McpTest {
     @Test
     fun `junie unregisters only its token-bearing entry`() {
         val projectDir = temp.newFolder("fresh")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
 
         agent.register(server("https://dm.example/mcp"))
         agent.unregister()
@@ -419,7 +426,7 @@ class McpTest {
         }
         val first = server("https://dm.example/mcp")
         val renewed = McpServer(first.url, first.headers + ("Authorization" to "Bearer renewed"), Instant.EPOCH)
-        val agent = AiAssistantAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = aiAssistant(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
 
         agent.register(first)
         agent.register(renewed)
@@ -434,7 +441,7 @@ class McpTest {
         assertEquals(setOf("github"), written.getValue("mcpServers").jsonObject.keys)
         assertTrue("other settings survive", written.getValue("other").jsonPrimitive.boolean)
         assertEquals(
-            setOf("/.ai/mcp/mcp.json", "/.ai/mcp/.datamimic-tmp"),
+            setOf("/.ai/mcp/mcp.json", "/.ai/mcp/.datamimic-tmp", "/.aiassistant/rules/datamimic.md"),
             File(projectDir, ".git/info/exclude").readLines().filter { it.isNotBlank() }.toSet(),
         )
     }
@@ -447,8 +454,8 @@ class McpTest {
             writeText("")
         }
         val server = server("https://dm.example/mcp")
-        AiAssistantAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server)
-        AiAssistantAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server).unregister()
+        aiAssistant(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server)
+        aiAssistant(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server).unregister()
         assertFalse("a plugin-only config is removed after restart", config.exists())
         assertFalse(Files.exists(projectDir.toPath().resolve(".ai")))
 
@@ -457,8 +464,8 @@ class McpTest {
             parentFile.mkdirs()
             writeText("user-rule\n")
         }
-        AiAssistantAgent(userIgnoreProject, GitIgnore(userIgnoreProject, git = null)).register(server)
-        AiAssistantAgent(userIgnoreProject, GitIgnore(userIgnoreProject, git = null), managedServer = server).unregister()
+        aiAssistant(userIgnoreProject, GitIgnore(userIgnoreProject, git = null)).register(server)
+        aiAssistant(userIgnoreProject, GitIgnore(userIgnoreProject, git = null), managedServer = server).unregister()
         assertEquals("user-rule\n", ignore.readText())
     }
 
@@ -469,7 +476,7 @@ class McpTest {
             parentFile.mkdirs()
             writeText("{not json")
         }
-        val agent = AiAssistantAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = aiAssistant(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
 
         assertThrows(Exception::class.java) { agent.register(server("https://dm.example/mcp")) }
         assertEquals("{not json", config.readText())
@@ -484,7 +491,7 @@ class McpTest {
         Files.createSymbolicLink(File(linkedProject, ".ai").toPath(), target.toPath())
 
         assertThrows(McpAgentException::class.java) {
-            AiAssistantAgent(linkedProject.toPath(), GitIgnore(linkedProject.toPath(), git = null)).register(server("https://dm.example/mcp"))
+            aiAssistant(linkedProject.toPath(), GitIgnore(linkedProject.toPath(), git = null)).register(server("https://dm.example/mcp"))
         }
         assertFalse(File(target, "mcp/mcp.json").exists())
 
@@ -498,7 +505,7 @@ class McpTest {
         git(repository, "add", AiAssistantAgent.CONFIG_PATH)
 
         assertThrows(McpAgentException::class.java) {
-            AiAssistantAgent(repository.toPath(), GitIgnore(repository.toPath(), Path.of("git"))).register(server("https://dm.example/mcp"))
+            aiAssistant(repository.toPath(), GitIgnore(repository.toPath(), Path.of("git"))).register(server("https://dm.example/mcp"))
         }
         assertEquals("{\"mcpServers\":{}}", config.readText())
     }
@@ -510,7 +517,7 @@ class McpTest {
             parentFile.mkdirs()
             writeText("""{"mcpServers":{"github":{"command":"docker"},"datamimic-platform":{"url":"https://other.example/mcp","headers":{"Authorization":"Bearer user-token"}}},"other":true}""")
         }
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
 
         agent.unregister()
 
@@ -530,7 +537,7 @@ class McpTest {
             parentFile.mkdirs()
             writeText("""{"mcpServers":{"datamimic-platform":{"url":"https://dm.example/mcp","headers":{"Authorization":"Bearer user-token"}}}}""")
         }
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
 
         agent.unregister()
         assertThrows(McpAgentException::class.java) { agent.register(server("https://dm.example/mcp")) }
@@ -548,7 +555,7 @@ class McpTest {
             parentFile.mkdirs()
             writeText("""{"mcpServers":{"datamimic-platform":{"url":"https://dm.example/mcp","headers":{"Authorization":"Bearer token","X-DATAMIMIC-Client-Binding":"binding"}}}}""")
         }
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null), managedServer = server("https://dm.example/mcp"))
 
         assertThrows(McpAgentException::class.java) { agent.register(server("https://dm.example/mcp")) }
         val error = assertThrows("the file still holds the agent's secret", McpAgentException::class.java) { agent.unregister() }
@@ -560,7 +567,7 @@ class McpTest {
     @Test
     fun `junie reports its secret when a changed config keeps it`() {
         val projectDir = temp.newFolder("changed-junie")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
         agent.register(server("https://dm.example/mcp"))
         val config = File(projectDir, JunieAgent.CONFIG_PATH).apply { appendText("\n// user note") }
 
@@ -573,7 +580,7 @@ class McpTest {
     @Test
     fun `junie reports its token after a user moved it into another field`() {
         val projectDir = temp.newFolder("moved-token-junie")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
         agent.register(server("https://dm.example/mcp"))
         File(projectDir, JunieAgent.CONFIG_PATH).writeText("""{"mcpServers":{"copy":{"env":{"MCP_TOKEN":"token"}}}}""")
 
@@ -584,7 +591,7 @@ class McpTest {
     fun `junie reports its token when the config cannot be checked`() {
         assumeFalse(isWindows())
         val projectDir = temp.newFolder("hidden-junie")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
         agent.register(server("https://dm.example/mcp"))
         val mcpDirectory = File(projectDir, ".junie/mcp")
         assumeTrue("the file system enforces permissions", mcpDirectory.setExecutable(false, false))
@@ -600,7 +607,7 @@ class McpTest {
     fun `junie reports its secret when the config path becomes a symbolic link`() {
         assumeFalse(isWindows())
         val projectDir = temp.newFolder("linked-later-junie")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
         agent.register(server("https://dm.example/mcp"))
         val tempDirectory = projectDir.toPath().resolve(JunieAgent.CONFIG_TEMP_DIR)
         Files.deleteIfExists(tempDirectory)
@@ -612,7 +619,7 @@ class McpTest {
         assertTrue(File(projectDir, JunieAgent.CONFIG_PATH).readText().contains("Bearer token"))
 
         val linkedConfigProject = temp.newFolder("config-linked-later-junie")
-        val linkedAgent = JunieAgent(linkedConfigProject.toPath(), GitIgnore(linkedConfigProject.toPath(), git = null))
+        val linkedAgent = junie(linkedConfigProject.toPath(), GitIgnore(linkedConfigProject.toPath(), git = null))
         linkedAgent.register(server("https://dm.example/mcp"))
         val sentinel = temp.newFile("external-config.json").apply { writeText("user target\n") }
         val config = linkedConfigProject.toPath().resolve(JunieAgent.CONFIG_PATH)
@@ -632,7 +639,7 @@ class McpTest {
         }
         val tracked = File(temp.newFolder(), "tracked")
         val git = script("git", "test -f '${tracked.path}'")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath()))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath()))
         agent.register(server("https://dm.example/mcp"))
         tracked.writeText("")
 
@@ -650,7 +657,7 @@ class McpTest {
             writeText("""{"mcpServers":{"datamimic-platform":{"url":"https://dm.example/mcp"}}}""")
         }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://dm.example/mcp"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://dm.example/mcp"))
 
         val entry = json.parseToJsonElement(config.readText()).jsonObject.getValue("mcpServers").jsonObject.getValue(MCP_SERVER_NAME).jsonObject
         assertEquals("Bearer token", entry.getValue("headers").jsonObject.getValue("Authorization").jsonPrimitive.content)
@@ -661,9 +668,9 @@ class McpTest {
         val projectDir = temp.newFolder("renewed-junie")
         val first = server("https://dm.example/mcp")
         val second = McpServer(first.url, mapOf("Authorization" to "Bearer renewed", "X-DATAMIMIC-Client-Binding" to "binding"), Instant.EPOCH)
-        val oldAgent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val oldAgent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
         oldAgent.register(first)
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(second)
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(second)
 
         oldAgent.unregister()
 
@@ -676,7 +683,7 @@ class McpTest {
     fun `junie refreshes after publishing and safely removing its token`() {
         val projectDir = temp.newFolder("refresh-junie")
         var refreshes = 0
-        val agent = JunieAgent(
+        val agent = junie(
             projectDir.toPath(),
             GitIgnore(projectDir.toPath(), git = null),
             managedServer = server("https://dm.example/mcp"),
@@ -698,7 +705,7 @@ class McpTest {
         }
 
         val exclusiveWarnings =
-            JunieAgent(exclusiveProject.toPath(), GitIgnore(exclusiveProject.toPath(), git = null)).register(server("https://x"))
+            junie(exclusiveProject.toPath(), GitIgnore(exclusiveProject.toPath(), git = null)).register(server("https://x"))
 
         assertTrue(exclusiveWarnings.single().contains("add the DATAMIMIC MCP routing there manually"))
         assertEquals("user guidance\n", File(exclusiveProject, ".junie/AGENTS.md").readText())
@@ -712,7 +719,7 @@ class McpTest {
         }
 
         val ruleWarnings =
-            JunieAgent(ruleProject.toPath(), GitIgnore(ruleProject.toPath(), git = null)).register(server("https://x"))
+            junie(ruleProject.toPath(), GitIgnore(ruleProject.toPath(), git = null)).register(server("https://x"))
 
         assertTrue(ruleWarnings.any { it.contains("already contains user guidance") })
         assertTrue(ruleWarnings.any { it.contains("user guidance was kept") })
@@ -725,15 +732,15 @@ class McpTest {
         val projectDir = temp.newFolder("migrate-exclusive-guidance")
         val exclusive = File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).apply {
             parentFile.mkdirs()
-            writeText(JunieAgent.ROUTING_RULE)
+            writeText(EXPECTED_GUIDANCE)
         }
         val rootGuidance = File(projectDir, JunieAgent.ROOT_GUIDANCE_PATH).apply { writeText("user root guidance\n") }
 
-        val warnings = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        val warnings = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         assertFalse(exclusive.exists())
         assertEquals("user root guidance\n", rootGuidance.readText())
-        assertEquals(JunieAgent.ROUTING_RULE, File(projectDir, JunieAgent.ROUTING_RULE_PATH).readText())
+        assertEquals(EXPECTED_GUIDANCE, File(projectDir, JunieAgent.ROUTING_RULE_PATH).readText())
         assertTrue(warnings.any { it.contains("older Junie versions") })
     }
 
@@ -745,11 +752,11 @@ class McpTest {
             writeText("user playbook\n")
         }
 
-        val warnings = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        val warnings = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         assertEquals("user playbook\n", playbook.readText())
         assertFalse(File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).exists())
-        assertEquals(JunieAgent.ROUTING_RULE, File(projectDir, JunieAgent.ROUTING_RULE_PATH).readText())
+        assertEquals(EXPECTED_GUIDANCE, File(projectDir, JunieAgent.ROUTING_RULE_PATH).readText())
         assertTrue(warnings.any { it.contains("older Junie versions") })
     }
 
@@ -760,13 +767,13 @@ class McpTest {
             parentFile.mkdirs()
             writeText("legacy user guidance\n")
         }
-        File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).apply { writeText(JunieAgent.ROUTING_RULE) }
+        File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).apply { writeText(EXPECTED_GUIDANCE) }
         File(projectDir, JunieAgent.ROUTING_RULE_PATH).apply {
             parentFile.mkdirs()
-            writeText(JunieAgent.ROUTING_RULE)
+            writeText(EXPECTED_GUIDANCE)
         }
 
-        val warnings = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        val warnings = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         assertEquals("legacy user guidance\n", legacy.readText())
         assertFalse(File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).exists())
@@ -787,13 +794,10 @@ For DATAMIMIC Platform project content, use only `datamimic_*` MCP tools. Begin 
             )
         }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         val guidance = File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH)
-        assertTrue(guidance.readText().contains("Never start data generation"))
-        assertTrue(guidance.readText().contains("Commit only a Ready execution"))
-        assertTrue(guidance.readText().contains("bounded authoring dry run"))
-        assertTrue(guidance.readText().contains("sign in or reconnect"))
+        assertEquals(EXPECTED_GUIDANCE, guidance.readText())
         assertFalse(rule.exists())
     }
 
@@ -816,11 +820,10 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
             )
         }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         val guidance = File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH)
-        assertTrue(guidance.readText().contains("Commit only a Ready execution"))
-        assertTrue(guidance.readText().contains("bounded authoring dry run"))
+        assertEquals(EXPECTED_GUIDANCE, guidance.readText())
         assertFalse(rule.exists())
     }
 
@@ -832,33 +835,15 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
             writeText(JunieAgent.PREVIOUS_ROUTING_RULES.first())
         }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
-        assertEquals(JunieAgent.ROUTING_RULE, guidance.readText())
-    }
-
-    @Test
-    fun `junie migrates the compact generated rule from an earlier development build`() {
-        val projectDir = temp.newFolder("compact-generated-rule")
-        val previous = checkNotNull(JunieAgent::class.java.getResourceAsStream("/junie/datamimic-agent-workflow.md"))
-            .bufferedReader(Charsets.UTF_8)
-            .use { reader -> reader.readLines().filter(String::isNotBlank).joinToString("\n") }
-        val rule = File(projectDir, JunieAgent.ROUTING_RULE_PATH).apply {
-            parentFile.mkdirs()
-            writeText(previous)
-        }
-
-        val warnings = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
-
-        assertTrue(warnings.isEmpty())
-        assertFalse(rule.exists())
-        assertEquals(JunieAgent.ROUTING_RULE, File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).readText())
+        assertEquals(EXPECTED_GUIDANCE, guidance.readText())
     }
 
     @Test
     fun `junie keeps exclusive guidance changed after registration`() {
         val projectDir = temp.newFolder("changed-guidance")
-        val agent = JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
+        val agent = junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null))
 
         agent.register(server("https://dm.example/mcp"))
         val guidance = File(projectDir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH)
@@ -878,7 +863,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         Files.createSymbolicLink(File(projectDir, ".junie/rules").toPath(), target.toPath())
 
         val warnings =
-            JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+            junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
 
         assertTrue(warnings.any { it.contains("symbolic link") })
         assertEquals("user target\n", sentinel.readText())
@@ -893,7 +878,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         Files.createSymbolicLink(File(projectDir, ".junie").toPath(), target.toPath())
 
         val error = assertThrows(McpAgentException::class.java) {
-            JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
+            junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://x"))
         }
 
         assertTrue(error.message!!.contains("symbolic link"))
@@ -907,7 +892,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         Files.createSymbolicLink(config.toPath(), sentinel.toPath())
 
         assertThrows(McpAgentException::class.java) {
-            JunieAgent(linkedConfigProject.toPath(), GitIgnore(linkedConfigProject.toPath(), git = null)).register(server("https://x"))
+            junie(linkedConfigProject.toPath(), GitIgnore(linkedConfigProject.toPath(), git = null)).register(server("https://x"))
         }
         assertEquals("user target\n", sentinel.readText())
         assertTrue(Files.isSymbolicLink(config.toPath()))
@@ -919,7 +904,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         Files.createSymbolicLink(File(linkedMcpProject, ".junie/mcp").toPath(), mcpTarget.toPath())
 
         assertThrows(McpAgentException::class.java) {
-            JunieAgent(linkedMcpProject.toPath(), GitIgnore(linkedMcpProject.toPath(), git = null)).register(server("https://x"))
+            junie(linkedMcpProject.toPath(), GitIgnore(linkedMcpProject.toPath(), git = null)).register(server("https://x"))
         }
         assertFalse(File(mcpTarget, "mcp.json").exists())
         assertFalse(File(linkedMcpProject, JunieAgent.ROUTING_RULE_PATH).exists())
@@ -930,7 +915,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         Files.createSymbolicLink(File(linkedTempProject, JunieAgent.CONFIG_TEMP_DIR).toPath(), tempTarget.toPath())
 
         assertThrows(McpAgentException::class.java) {
-            JunieAgent(linkedTempProject.toPath(), GitIgnore(linkedTempProject.toPath(), git = null)).register(server("https://x"))
+            junie(linkedTempProject.toPath(), GitIgnore(linkedTempProject.toPath(), git = null)).register(server("https://x"))
         }
         assertFalse(File(tempTarget, "mcp.json").exists())
         assertFalse(File(linkedTempProject, JunieAgent.ROUTING_RULE_PATH).exists())
@@ -944,7 +929,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
             writeText("/mcp/other.json\n")
         }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://dm.example/mcp"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git = null)).register(server("https://dm.example/mcp"))
 
         assertEquals(
             listOf("/mcp/other.json", "/AGENTS.md", "# DATAMIMIC JetBrains MCP", "/mcp/mcp.json", "/mcp/.datamimic-tmp", "# End DATAMIMIC JetBrains MCP"),
@@ -967,7 +952,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         git(repository, "add", "nested/project/.junie/mcp/mcp.json")
 
         val error = assertThrows(McpAgentException::class.java) {
-            JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), Path.of("git"))).register(server("https://x"))
+            junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), Path.of("git"))).register(server("https://x"))
         }
 
         assertTrue(error.message!!.contains("tracked by Git"))
@@ -982,7 +967,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         git(repository, "init")
         val projectDir = File(repository, "nested/project").apply { mkdirs() }
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), Path.of("git"))).register(server("https://x"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), Path.of("git"))).register(server("https://x"))
 
         assertTrue(File(projectDir, ".junie/mcp/mcp.json").exists())
         assertFalse(File(projectDir, ".junie/.gitignore").exists())
@@ -1003,7 +988,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
             "case \"$1\" in ls-files) exit 1 ;; rev-parse) echo '${exclude.path}' ;; esac",
         )
 
-        JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
+        junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
 
         assertEquals(
             setOf("/.junie/mcp/mcp.json", "/.junie/mcp/.datamimic-tmp", "/.junie/AGENTS.md"),
@@ -1020,7 +1005,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         val git = script("git", "echo 'index unavailable' >&2; exit 2")
 
         val error = assertThrows(McpAgentException::class.java) {
-            JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
+            junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
         }
 
         assertTrue(error.message!!.contains("cannot determine"))
@@ -1038,7 +1023,7 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
         val git = script("git", "exit 0")
 
         val error = assertThrows(McpAgentException::class.java) {
-            JunieAgent(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
+            junie(projectDir.toPath(), GitIgnore(projectDir.toPath(), git.toPath())).register(server("https://x"))
         }
         assertTrue(error.message!!.contains("tracked by Git"))
         assertFalse(File(projectDir, ".junie/mcp/mcp.json").exists())
@@ -1063,4 +1048,9 @@ If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or 
     }
 
     private fun isWindows() = System.getProperty("os.name").startsWith("Windows")
+
+    private companion object {
+        const val PLATFORM_INSTRUCTIONS = "Platform guidance: use datamimic_build_project."
+        val EXPECTED_GUIDANCE = guidanceText(PLATFORM_INSTRUCTIONS)
+    }
 }

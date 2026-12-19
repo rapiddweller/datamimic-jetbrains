@@ -24,7 +24,7 @@ class AgentDiscoveryTest {
     @Test
     fun `a platform project publishes its scoped Junie configuration`() {
         val projectDir = temp.newFolder("platform-project").toPath()
-        junieAgent(projectDir, path = null).register(
+        junieAgent(projectDir, path = null, guidance = { "Platform guidance." }).register(
             McpServer(
                 "https://dm.example/api/v2/mcp/projects/project-1",
                 mapOf("Authorization" to "Bearer token", "X-DATAMIMIC-Client-Binding" to "binding"),
@@ -39,8 +39,7 @@ class AgentDiscoveryTest {
         val guidance = Files.readString(projectDir.resolve(JunieAgent.EXCLUSIVE_GUIDANCE_PATH))
         assertTrue(guidance.contains("only the available `datamimic_*` MCP tools"))
         assertTrue(guidance.contains("Never start data generation"))
-        assertTrue(guidance.contains("Commit only a Ready execution"))
-        assertTrue(guidance.contains("bounded authoring dry run"))
+        assertTrue(guidance.contains("Platform guidance."))
         assertTrue(Files.notExists(projectDir.resolve(JunieAgent.ROUTING_RULE_PATH)))
     }
 }
