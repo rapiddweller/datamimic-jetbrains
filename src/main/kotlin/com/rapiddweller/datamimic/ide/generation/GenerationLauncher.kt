@@ -8,6 +8,7 @@ import com.intellij.openapi.application.EDT
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.platform.ide.progress.withBackgroundProgress
+import com.rapiddweller.datamimic.core.generation.BlockReason
 import com.rapiddweller.datamimic.core.generation.GenerationReadiness
 import com.rapiddweller.datamimic.core.generation.GenerationRun
 import com.rapiddweller.datamimic.core.generation.GenerationStart
@@ -54,7 +55,7 @@ internal fun startGeneration(
                 val confirmed = when (val readiness = preparation.readiness) {
                     GenerationReadiness.Ready -> false
                     is GenerationReadiness.Blocked -> {
-                        Messages.showErrorDialog(project, readiness.reason, "Generation Not Started")
+                        Messages.showErrorDialog(project, blockedText(readiness), "Generation Not Started")
                         return@launch rejected()
                     }
                     is GenerationReadiness.RequiresConfirmation -> {
@@ -91,6 +92,14 @@ internal fun startGeneration(
             rejected()
         }
     }
+}
+
+/** The text for each [BlockReason]. */
+internal fun blockedText(blocked: GenerationReadiness.Blocked): String = when (blocked.reason) {
+    BlockReason.NOT_SIGNED_IN -> "Sign in before starting generation."
+    BlockReason.SYNC_FAILED -> "The plugin cannot sync the files with the platform, so the run can use old files. ${blocked.detail.orEmpty()}".trim()
+    BlockReason.SYNC_TIMEOUT -> "The sync with the platform did not finish in time, so the run can use old files. Try again."
+    BlockReason.SYNC_CANCELLED -> "The project closed before the sync with the platform finished."
 }
 
 private fun confirm(project: Project, issues: List<SyncIssue>): Boolean = Messages.showOkCancelDialog(

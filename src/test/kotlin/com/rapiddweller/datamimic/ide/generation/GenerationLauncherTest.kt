@@ -4,6 +4,8 @@
 
 package com.rapiddweller.datamimic.ide.generation
 
+import com.rapiddweller.datamimic.core.generation.BlockReason
+import com.rapiddweller.datamimic.core.generation.GenerationReadiness
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -39,5 +41,14 @@ class GenerationLauncherTest {
         assertTrue(text.contains("f20.xml"))
         assertTrue(!text.contains("f21.xml"))
         assertTrue(text.endsWith("… and 5 more"))
+    }
+
+    @Test
+    fun `each block reason has its own text and its own code`() {
+        val texts = BlockReason.entries.map { blockedText(GenerationReadiness.Blocked(it, "offline")) }
+
+        assertEquals(texts.size, texts.toSet().size)
+        assertEquals(BlockReason.entries.size, BlockReason.entries.map { it.code }.toSet().size)
+        assertTrue(blockedText(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "offline")).endsWith("offline"))
     }
 }

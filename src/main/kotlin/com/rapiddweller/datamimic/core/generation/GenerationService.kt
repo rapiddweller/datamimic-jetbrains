@@ -34,8 +34,23 @@ sealed interface GenerationReadiness {
         }
     }
 
-    /** The sync state is not known. A run must not start. [reason] tells the user why. */
-    data class Blocked(val reason: String) : GenerationReadiness
+    /** The sync state is not known. A run must not start. [reason] tells why; [detail] is the error text of [BlockReason.SYNC_FAILED]. */
+    data class Blocked(val reason: BlockReason, val detail: String? = null) : GenerationReadiness
+}
+
+/** Why a generation cannot start. The [code] is stable, so logs and tests do not depend on the wording of the UI. */
+enum class BlockReason(val code: String) {
+    /** Nobody is signed in. */
+    NOT_SIGNED_IN("not_signed_in"),
+
+    /** The sync pass threw, for example because the platform cannot be reached. */
+    SYNC_FAILED("sync_failed"),
+
+    /** The sync pass or its uploads did not finish in time. */
+    SYNC_TIMEOUT("sync_timeout"),
+
+    /** The project closed before the sync pass finished. */
+    SYNC_CANCELLED("sync_cancelled"),
 }
 
 /** The result of [GenerationService.prepare]. Give it to [GenerationService.start] one time. */
@@ -108,7 +123,7 @@ class GenerationService(
     internal suspend fun prepare(identity: FolderIdentity, files: GenerationFiles): GenerationPreparation {
         val session = currentSession()
         val readiness = when {
-            session == null -> GenerationReadiness.Blocked("Sign in before starting generation.")
+            session == null -> GenerationReadiness.Blocked(BlockReason.NOT_SIGNED_IN)
             else -> readiness(files)
         }
         val accepted = (readiness as? GenerationReadiness.RequiresConfirmation)?.issues.orEmpty().toSet()
@@ -121,9 +136,7 @@ class GenerationService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return GenerationReadiness.Blocked(
-                "The plugin cannot sync the files with the platform, so the run can use old files. ${generationErrorText(e)}",
-            )
+            return GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, generationErrorText(e))
         }
         return when (result) {
             SyncResult.Completed -> GenerationReadiness.Ready
@@ -133,8 +146,8 @@ class GenerationService(
                 ?: GenerationReadiness.Ready
             is SyncResult.NotFinished -> GenerationReadiness.Blocked(
                 when (result.reason) {
-                    SyncResult.Reason.TIMEOUT -> "The sync with the platform did not finish in ${syncTimeout.inWholeSeconds} s, so the run can use old files. Try again."
-                    SyncResult.Reason.CANCELLED -> "The project closed before the sync with the platform finished."
+                    SyncResult.Reason.TIMEOUT -> BlockReason.SYNC_TIMEOUT
+                    SyncResult.Reason.CANCELLED -> BlockReason.SYNC_CANCELLED
                 },
             )
         }
@@ -152,7 +165,7 @@ class GenerationService(
         when (preparation.readiness) {
             GenerationReadiness.Ready -> Unit
             is GenerationReadiness.RequiresConfirmation -> require(confirmed) { "The user did not confirm the files that are not on the platform." }
-            is GenerationReadiness.Blocked -> throw IllegalArgumentException(preparation.readiness.reason)
+            is GenerationReadiness.Blocked -> throw IllegalArgumentException("The generation is blocked: ${preparation.readiness.reason.code}.")
         }
         require(preparation.used.compareAndSet(false, true)) { "This preparation started a run before." }
         if (currentSession() != preparation.session) return GenerationStart.Stale(StaleReason.SESSION_CHANGED)
