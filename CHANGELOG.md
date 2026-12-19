@@ -4,6 +4,25 @@
 
 ## [Unreleased]
 
+## [0.8.1]
+
+Use the new plugin icon, and describe the agent tools of DATAMIMIC Platform 5.0.
+
+- Use the new plugin icon: three connected gears on a dark tile.
+
+### Agent tools with DATAMIMIC Platform 5.0
+
+The plugin connects Junie, AI Assistant and Claude Code to the MCP server of the platform. With Platform 5.0, the agents get these tools. The tools that an agent sees depend on the enabled capabilities and on your project role.
+
+- **Project files:** list, search and read the project files. Create, update, move and delete plain files. An agent takes over a file lock only after you confirm it.
+- **Data sources:** list the environments, read database metadata, and scan object storage and MongoDB sources. The agent gets the structure only, not the values or the credentials.
+- **Model authoring:** read a model overview, field references and relationships, and look up the DATAMIMIC XML capabilities, references and schema. Check a candidate change statically before the build.
+- **Build and commit:** the platform builds a change on a worker and checks it against the expectations in `acceptance/build.json`, for example `field_absent` and `unique`. Only a build that passes can be committed. A build that waits more than two minutes for a free worker ends as `queue_expired`. A build whose worker stops ends as `worker_lost`.
+- **ML models:** a build lists the ML models that a model samples (`sampled_models`). The agent pins each model with `modelFingerprint` before the commit.
+- **Generation runs:** start a run only with your consent to unknown external writes. Read the status, cancel the run, list the artifacts, read XML and JSON artifacts, and check a CSV artifact for absent fields, unique values and required values.
+- **Environment check:** test a saved environment without changing it.
+- **Agent guidance:** the platform sends the rules for these tools in the MCP `instructions`. The plugin writes them to `.junie/AGENTS.md` and `.aiassistant/rules/datamimic.md` (since 0.8.0).
+
 ## [0.8.0]
 
 Take the agent guidance from the connected platform, give AI Assistant chat a project rule, and make sync, generation and agent cleanup report what happened.
