@@ -67,8 +67,10 @@ The connected platform owns the agent guidance. During each MCP publication the 
 request with the project token and reads `result.instructions`. The plugin keeps no copy of the text, so the guidance
 always matches the platform version.
 
-The plugin writes the text, with its own routing lines, to these files. Each file starts with a marker comment. The
-plugin changes or removes only a file with this marker.
+The plugin writes the text to these files. Before the platform text it adds its own IDE routing lines: use only the
+`datamimic_*` MCP tools and no local fallback. The platform text holds every other rule. Each file starts with a marker
+comment. The plugin changes or removes only a file with this marker, so it also replaces a user copy that keeps the
+marker line.
 
 | Agent | File |
 |---|---|
@@ -82,8 +84,16 @@ IDE applies to a new rule file.
 The plugin never replaces user-owned `.junie/AGENTS.md`, root `AGENTS.md`, `.junie/playbook.md`, user rules or a user
 `.aiassistant/rules/datamimic.md`. A file that Git tracks stays unchanged, and the plugin tells you. Legacy
 `.junie/guidelines.md` and `.junie/guidelines/` stay untouched and need a manual inclusion. The plugin adds the files to
-the local Git exclude. When the platform sends no instructions or the handshake fails, the plugin writes no guidance,
-removes the guidance that it wrote earlier, keeps the MCP configuration, and shows a warning.
+the local Git exclude. Each publication asks the platform again, so a new platform version reaches the files at the next
+publication.
+
+- The platform sends no instructions: the plugin writes no guidance, removes the guidance that it wrote earlier, keeps
+  the MCP configuration, and shows a warning.
+- The handshake fails, for example by a network error, a time-out or an HTTP error: the plugin keeps the guidance that
+  is there, keeps the MCP configuration, and shows a warning.
+
+When the project disconnects or the session ends, the plugin removes the AI Assistant rule, because it holds the
+platform text, and that text must not outlive the session. The Junie routing file stays, as ADR 0002 describes.
 
 ## Junie and AI Assistant MCP
 

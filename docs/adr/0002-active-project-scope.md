@@ -52,8 +52,7 @@ flowchart LR
     in `.junie/mcp/mcp.json`. In a project without user guidance, publish the routing as `.junie/AGENTS.md` for the
     supported Junie runtime. With combined root, playbook, or rule guidance, publish `.junie/rules/datamimic.md` instead.
     Exclusive and legacy user guidance is left unchanged and requires manual inclusion. The guidance combines
-    Junie-only routing and generation limits with the `instructions` that the platform sends in its MCP `initialize`
-    result. The plugin keeps no copy of that text.
+    Junie-only IDE routing with the `instructions` that the platform sends in its MCP `initialize` result. The plugin keeps no copy of that text.
   - **AI Assistant:** the default-off project setting writes the managed entry to `.ai/mcp/mcp.json` and the same
     guidance to `.aiassistant/rules/datamimic.md`, removes only that exact entry and the plugin-owned rule on disable or
     disconnect, and leaves **Automatically enable new and changed MCP servers** and
@@ -112,7 +111,9 @@ stateDiagram-v2
   JetBrains plugin APIs. Recheck them against a real supported Junie version before every release that changes agent
   setup.
 - The generic workflow is the `instructions` of the platform's MCP `initialize` result. The plugin is not a second
-  policy owner and keeps no copy. Without instructions, the plugin writes no guidance.
+  policy owner and keeps no copy. Without instructions, the plugin writes no guidance and removes its earlier file. A
+  failed handshake keeps the earlier file. The AI Assistant rule goes with the registration, but the Junie routing file
+  stays: the AI Assistant rule holds the platform text, which must not outlive the session.
 
 ## Verification
 

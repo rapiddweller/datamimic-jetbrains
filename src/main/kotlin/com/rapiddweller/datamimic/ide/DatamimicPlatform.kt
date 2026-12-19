@@ -108,8 +108,8 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
     val generation = GenerationApi(transport)
     private val lsp = LspApi(transport)
     private val locks = LocksApi(transport)
-    /** The agent guidance of the connected platform, shared by every agent that gets project rules. */
-    val mcpGuidance = McpInstructions(http)
+    /** A new reader of the platform's agent guidance. Use one for each publication; it keeps its answer. */
+    fun newMcpGuidance() = McpInstructions(http)
     private val mcpAccess = McpAccess(
         ProjectTokensApi(transport), ApplicationInfo.getInstance().build.productCode,
         object : McpCredentialStore {

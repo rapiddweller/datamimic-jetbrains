@@ -38,7 +38,6 @@ class AgentDiscoveryTest {
         assertEquals("Bearer token", entry.getValue("headers").jsonObject.getValue("Authorization").jsonPrimitive.content)
         val guidance = Files.readString(projectDir.resolve(JunieAgent.EXCLUSIVE_GUIDANCE_PATH))
         assertTrue(guidance.contains("only the available `datamimic_*` MCP tools"))
-        assertTrue(guidance.contains("Never start data generation"))
         assertTrue(guidance.contains("Platform guidance."))
         assertTrue(Files.notExists(projectDir.resolve(JunieAgent.ROUTING_RULE_PATH)))
     }

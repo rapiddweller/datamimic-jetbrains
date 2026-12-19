@@ -187,13 +187,14 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
     /** IDE agents of this window that can be connected automatically. */
     private fun windowAgents(projectDir: Path): List<McpAgent> {
         val path = EnvironmentUtil.getValue("PATH")
+        val guidance = platform.newMcpGuidance()
         return discoverSessionAgents(projectDir, path) + buildList {
-            add(junieAgent(projectDir, path, platform.mcpGuidance, filesChanged = { refreshJunieFiles(projectDir) }))
+            add(junieAgent(projectDir, path, guidance, filesChanged = { refreshJunieFiles(projectDir) }))
             if (project.service<AiAssistantSettings>().publishMcp) {
                 add(AiAssistantAgent(
                     projectDir,
                     GitIgnore(projectDir, findOnPath("git", path)),
-                    platform.mcpGuidance,
+                    guidance,
                     filesChanged = { refreshAiAssistantFiles(projectDir) },
                 ))
             }

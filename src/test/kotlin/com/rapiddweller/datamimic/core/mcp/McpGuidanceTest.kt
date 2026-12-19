@@ -10,8 +10,12 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.http.HttpClient
 import java.nio.file.Files
+import java.time.Duration
 import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
@@ -30,19 +34,28 @@ class McpGuidanceTest {
 
     private val requests = CopyOnWriteArrayList<Pair<Map<String, String>, String>>()
     private val http = HttpClient.newHttpClient()
-    private val guidance = McpInstructions(http)
+    private var guidance = McpInstructions(http)
+    private val release = CountDownLatch(1)
     private val endpoint = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
 
     @Volatile private var status = 200
     @Volatile private var contentType = "application/json"
+    @Volatile private var hang = false
     @Volatile private var reply = result("""{"instructions":"$INSTRUCTIONS"}""")
 
     init {
-        endpoint.createContext("/mcp") { exchange ->
+        endpoint.executor = Executors.newCachedThreadPool()
+        endpoint.createContext("/") { exchange ->
             requests += exchange.requestHeaders.entries.associate { it.key.lowercase() to it.value.first() } to
                 exchange.requestBody.readAllBytes().toString(Charsets.UTF_8)
             val body = reply.toByteArray()
             exchange.responseHeaders.add("Content-Type", contentType)
+            if (hang) {
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.apply { write("event: ping\ndata:\n\n".toByteArray()); flush() }
+                release.await(30, TimeUnit.SECONDS)
+                return@createContext
+            }
             exchange.sendResponseHeaders(status, body.size.toLong())
             exchange.responseBody.use { it.write(body) }
         }
@@ -50,13 +63,21 @@ class McpGuidanceTest {
     }
 
     @After
-    fun stop() = endpoint.stop(0)
+    fun stop() {
+        release.countDown()
+        endpoint.stop(0)
+    }
 
-    private val server get() = McpServer(
-        "http://127.0.0.1:${endpoint.address.port}/mcp",
+    private fun server(path: String = "/mcp") = McpServer(
+        "http://127.0.0.1:${endpoint.address.port}$path",
         mapOf("Authorization" to "Bearer token", "X-DATAMIMIC-Client-Binding" to "binding"),
         Instant.EPOCH,
     )
+
+    /** The next publication gets its own reader, as in the plugin. */
+    private fun nextPublication() {
+        guidance = McpInstructions(http)
+    }
 
     private fun junie(dir: File, git: GitIgnore = GitIgnore(dir.toPath(), null)) = JunieAgent(dir.toPath(), git, guidance)
 
@@ -66,7 +87,7 @@ class McpGuidanceTest {
     fun `Junie and AI Assistant get the identical text that the platform sends, from one handshake`() {
         val dir = temp.newFolder("both")
 
-        val warnings = junie(dir).register(server) + aiAssistant(dir).register(server)
+        val warnings = junie(dir).register(server()) + aiAssistant(dir).register(server())
 
         assertTrue(warnings.isEmpty())
         val expected = guidanceText(INSTRUCTIONS)
@@ -88,7 +109,7 @@ class McpGuidanceTest {
         reply = "event: message\ndata: ${result("""{"instructions":"$INSTRUCTIONS"}""")}\n\n"
         val dir = temp.newFolder("sse")
 
-        assertTrue(aiAssistant(dir).register(server).isEmpty())
+        assertTrue(aiAssistant(dir).register(server()).isEmpty())
 
         assertEquals(guidanceText(INSTRUCTIONS), File(dir, AiAssistantAgent.GUIDANCE_PATH).readText())
     }
@@ -98,7 +119,7 @@ class McpGuidanceTest {
         reply = result("""{"serverInfo":{"name":"datamimic"}}""")
         val dir = temp.newFolder("missing")
 
-        val warnings = junie(dir).register(server) + aiAssistant(dir).register(server)
+        val warnings = junie(dir).register(server()) + aiAssistant(dir).register(server())
 
         assertEquals(2, warnings.size)
         assertTrue(warnings.all { it.contains("no MCP instructions") })
@@ -110,22 +131,116 @@ class McpGuidanceTest {
     }
 
     @Test
-    fun `a failed handshake removes the guidance of an earlier run and warns`() {
-        val dir = temp.newFolder("failed")
-        junie(dir).register(server)
-        aiAssistant(dir).register(server)
-        status = 500
-        reply = "boom"
-        val retry = McpInstructions(http)
+    fun `a platform without instructions removes the guidance that the plugin wrote earlier`() {
+        val dir = temp.newFolder("withdrawn")
+        junie(dir).register(server())
+        aiAssistant(dir).register(server())
+        reply = result("{}")
+        nextPublication()
 
-        val warnings = JunieAgent(dir.toPath(), GitIgnore(dir.toPath(), null), retry).register(server) +
-            AiAssistantAgent(dir.toPath(), GitIgnore(dir.toPath(), null), retry).register(server)
+        val warnings = junie(dir).register(server()) + aiAssistant(dir).register(server())
 
-        assertEquals(2, warnings.size)
-        assertTrue(warnings.all { it.contains("HTTP 500") })
+        assertTrue(warnings.all { it.contains("no MCP instructions") })
         assertFalse(File(dir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).exists())
         assertFalse(File(dir, AiAssistantAgent.GUIDANCE_PATH).exists())
+    }
+
+    @Test
+    fun `a failed handshake keeps the earlier guidance and warns`() {
+        val dir = temp.newFolder("failed")
+        junie(dir).register(server())
+        aiAssistant(dir).register(server())
+        status = 500
+        reply = "boom"
+        nextPublication()
+
+        val warnings = junie(dir).register(server()) + aiAssistant(dir).register(server())
+
+        assertEquals(2, warnings.size)
+        assertTrue(warnings.all { it.contains("HTTP 500") && it.contains("kept the earlier guidance") })
+        assertEquals(guidanceText(INSTRUCTIONS), File(dir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).readText())
+        assertEquals(guidanceText(INSTRUCTIONS), File(dir, AiAssistantAgent.GUIDANCE_PATH).readText())
         assertTrue(File(dir, JunieAgent.CONFIG_PATH).exists())
+    }
+
+    @Test
+    fun `a later publication gets the new text, and another server asks again`() {
+        val dir = temp.newFolder("fresh")
+        junie(dir).register(server())
+        reply = result("""{"instructions":"New text."}""")
+        nextPublication()
+
+        junie(dir).register(server())
+
+        assertEquals(guidanceText("New text."), File(dir, JunieAgent.EXCLUSIVE_GUIDANCE_PATH).readText())
+        val shared = McpInstructions(http)
+        requests.clear()
+        shared.instructions(server("/mcp/p1"))
+        shared.instructions(server("/mcp/p1"))
+        shared.instructions(server("/mcp/p2"))
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun `a malformed result is a warning and the MCP configuration is still written`() {
+        for (malformed in listOf("""{"jsonrpc":"2.0","id":1,"result":[]}""", result("""{"instructions":{"text":"x"}}"""))) {
+            reply = malformed
+            nextPublication()
+            val dir = temp.newFolder()
+
+            val warnings = junie(dir).register(server()) + aiAssistant(dir).register(server())
+
+            assertEquals(2, warnings.size)
+            assertTrue(warnings.all { it.contains("unreadable") })
+            assertTrue(File(dir, JunieAgent.CONFIG_PATH).exists())
+            assertTrue(File(dir, AiAssistantAgent.CONFIG_PATH).exists())
+        }
+    }
+
+    @Test
+    fun `a bad server address is a warning, not an exception`() {
+        val warning = McpInstructions(http).runCatching { instructions(McpServer("not a url", emptyMap(), Instant.EPOCH)) }
+        assertTrue(warning.exceptionOrNull() is McpAgentException)
+    }
+
+    @Test
+    fun `a rule parent that is a regular file is a warning and the MCP configuration is still written`() {
+        for (blocked in listOf(".aiassistant", ".aiassistant/rules")) {
+            val dir = temp.newFolder()
+            File(dir, blocked).apply {
+                parentFile.mkdirs()
+                writeText("not a directory")
+            }
+
+            val warnings = aiAssistant(dir).register(server())
+
+            assertTrue(warnings.single().contains("not a directory"))
+            assertTrue(File(dir, AiAssistantAgent.CONFIG_PATH).exists())
+        }
+    }
+
+    @Test
+    fun `an event stream that stays open ends with a warning inside the bound`() {
+        hang = true
+        val dir = temp.newFolder("hang")
+        val started = System.nanoTime()
+
+        val warnings = AiAssistantAgent(dir.toPath(), GitIgnore(dir.toPath(), null), McpInstructions(http, Duration.ofSeconds(1))).register(server())
+
+        assertTrue("took ${Duration.ofNanos(System.nanoTime() - started)}", System.nanoTime() - started < Duration.ofSeconds(10).toNanos())
+        assertTrue(warnings.single().contains("timed out"))
+        assertTrue(File(dir, AiAssistantAgent.CONFIG_PATH).exists())
+    }
+
+    @Test
+    fun `an event stream with a priming event before the answer works`() {
+        contentType = "text/event-stream"
+        reply = "data:\n\nid: 0\ndata: not json\n\nevent: message\ndata: ${result("""{"instructions":"$INSTRUCTIONS"}""")}\n\n"
+        val dir = temp.newFolder("priming")
+
+        assertTrue(aiAssistant(dir).register(server()).isEmpty())
+
+        assertEquals(guidanceText(INSTRUCTIONS), File(dir, AiAssistantAgent.GUIDANCE_PATH).readText())
     }
 
     @Test
@@ -133,7 +248,7 @@ class McpGuidanceTest {
         reply = """{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Unsupported protocol version"}}"""
         val dir = temp.newFolder("rpc-error")
 
-        val warnings = aiAssistant(dir).register(server)
+        val warnings = aiAssistant(dir).register(server())
 
         assertTrue(warnings.single().contains("refused"))
         assertFalse(File(dir, AiAssistantAgent.GUIDANCE_PATH).exists())
@@ -159,8 +274,8 @@ class McpGuidanceTest {
         }
         val ignore = GitIgnore(dir.toPath(), git.toPath())
 
-        val ai = aiAssistant(dir, ignore).register(server)
-        val junie = junie(dir, ignore).register(server)
+        val ai = aiAssistant(dir, ignore).register(server())
+        val junie = junie(dir, ignore).register(server())
 
         assertTrue(ai.single().contains("tracked by Git"))
         assertTrue(junie.single().contains("tracked by Git"))
@@ -171,7 +286,7 @@ class McpGuidanceTest {
     fun `unregister removes the AI Assistant rule and the next refresh writes it again`() {
         val dir = temp.newFolder("unregister")
         val agent = aiAssistant(dir)
-        agent.register(server)
+        agent.register(server())
         val rule = File(dir, AiAssistantAgent.GUIDANCE_PATH)
         assertTrue(rule.exists())
         assertEquals(setOf("/rules/datamimic.md"), File(dir, ".aiassistant/.gitignore").readLines().filter { it.isNotBlank() }.toSet())
@@ -180,7 +295,7 @@ class McpGuidanceTest {
 
         assertFalse(rule.exists())
         assertFalse(File(dir, AiAssistantAgent.CONFIG_PATH).exists())
-        agent.register(server)
+        agent.register(server())
         assertTrue(rule.exists())
     }
 
@@ -193,7 +308,7 @@ class McpGuidanceTest {
         }
         val agent = aiAssistant(dir)
 
-        val warnings = agent.register(server)
+        val warnings = agent.register(server())
         agent.unregister()
 
         assertTrue(warnings.single().contains("already contains user guidance"))
@@ -207,7 +322,7 @@ class McpGuidanceTest {
         val target = temp.newFolder("elsewhere")
         Files.createSymbolicLink(File(dir, ".aiassistant").toPath(), target.toPath())
 
-        val warnings = aiAssistant(dir).register(server)
+        val warnings = aiAssistant(dir).register(server())
 
         assertTrue(warnings.single().contains("symbolic link"))
         assertEquals(emptyList<String>(), target.list()!!.toList().filter { it == "rules" })

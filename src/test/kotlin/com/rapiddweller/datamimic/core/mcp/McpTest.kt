@@ -397,8 +397,6 @@ class McpTest {
         if (!isWindows()) assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(config.toPath())))
         val routing = File(projectDir, ".junie/rules/datamimic.md").readText()
         assertEquals(EXPECTED_GUIDANCE, routing)
-        assertTrue(routing.contains("Never start data generation"))
-        assertTrue(routing.contains("sign in or reconnect"))
         assertEquals("user root guidance\n", rootGuidance.readText())
 
         assertEquals(setOf("github", "datamimic-platform"), json.parseToJsonElement(config.readText()).jsonObject.getValue("mcpServers").jsonObject.keys)

@@ -6,71 +6,111 @@ package com.rapiddweller.datamimic.core.mcp
 
 import com.rapiddweller.datamimic.core.PlatformHeader
 import com.rapiddweller.datamimic.core.json
-import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 /** The agent guidance of the connected platform. The platform owns the text; the plugin keeps no copy. */
 fun interface McpGuidance {
-    /** Blocking. Throws [McpAgentException] with the reason when the platform gives no guidance. */
-    fun instructions(server: McpServer): String
+    /**
+     * Blocking. Returns the text, or null when the handshake worked but the platform sent no instructions.
+     * Throws [McpAgentException] with the reason for every failure.
+     */
+    fun instructions(server: McpServer): String?
 }
 
-/** Reads the `instructions` of the MCP `initialize` result with the project token of [server]. */
-class McpInstructions(private val http: HttpClient) : McpGuidance {
-    private var cachedServer: McpServer? = null
-    private var cachedText: String? = null
+/**
+ * Reads the `instructions` of the MCP `initialize` result with the project token of [server].
+ * One instance serves one publication: it asks the platform once for each server, so Junie and AI Assistant share
+ * the request. A later publication needs a new instance, because the platform text changes with its version.
+ */
+class McpInstructions(private val http: HttpClient, private val timeout: Duration = Duration.ofSeconds(15)) : McpGuidance {
+    private var answered: Pair<McpServer, String?>? = null
 
-    // WHY: Junie and AI Assistant publish with the same server, so one publication asks the platform once.
-    // A failure is not cached, so a retry with the same token asks again.
     @Synchronized
-    override fun instructions(server: McpServer): String {
-        cachedText?.takeIf { cachedServer == server }?.let { return it }
-        return fetch(server).also {
-            cachedServer = server
-            cachedText = it
-        }
+    override fun instructions(server: McpServer): String? {
+        answered?.takeIf { it.first == server }?.let { return it.second }
+        return fetch(server).also { answered = server to it }
     }
 
-    private fun fetch(server: McpServer): String {
-        val builder = HttpRequest.newBuilder(URI(server.url))
-            .timeout(TIMEOUT)
-            .header(PlatformHeader.CONTENT_TYPE.wireName, "application/json")
-            .header("Accept", "application/json, text/event-stream")
-        server.headers.forEach { (name, value) -> builder.header(name, value) }
-        val response = try {
-            http.send(builder.POST(HttpRequest.BodyPublishers.ofString(INITIALIZE.toString())).build(), HttpResponse.BodyHandlers.ofString())
-        } catch (e: IOException) {
+    private fun fetch(server: McpServer): String? {
+        val request = try {
+            HttpRequest.newBuilder(URI.create(server.url))
+                .timeout(timeout)
+                .header(PlatformHeader.CONTENT_TYPE.wireName, "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .apply { server.headers.forEach { (name, value) -> header(name, value) } }
+                .POST(HttpRequest.BodyPublishers.ofString(INITIALIZE.toString()))
+                .build()
+        } catch (_: IllegalArgumentException) {
+            throw McpAgentException("the MCP server address or headers are invalid")
+        }
+        val body = AtomicReference<InputStream?>()
+        val sent = http.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
+        // WHY: the request timeout ends at the response headers; an event stream can stay open without an answer.
+        val exchange = sent.thenApplyAsync { response -> read(response, body) }.orTimeout(timeout.toMillis(), TimeUnit.MILLISECONDS)
+        val reply = try {
+            exchange.get()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw McpAgentException("the MCP handshake was interrupted")
+        } catch (e: ExecutionException) {
+            throw when (val cause = e.cause) {
+                is McpAgentException -> cause
+                is TimeoutException -> McpAgentException("the MCP handshake timed out")
+                else -> McpAgentException("the MCP handshake failed (${(cause ?: e).javaClass.simpleName})")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
             throw McpAgentException("the MCP handshake failed (${e.javaClass.simpleName})")
+        } finally {
+            sent.cancel(true)
+            body.get()?.let { runCatching(it::close) }
         }
-        if (response.statusCode() !in 200..299) throw McpAgentException("the MCP handshake answered HTTP ${response.statusCode()}")
-        val isEventStream = response.headers().firstValue(PlatformHeader.CONTENT_TYPE.wireName).orElse("").startsWith("text/event-stream")
-        val reply = runCatching { if (isEventStream) lastEventStreamMessage(response.body()) else json.parseToJsonElement(response.body()).jsonObject }
-            .getOrNull() ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
         reply["error"]?.let { throw McpAgentException("the MCP handshake was refused") }
-        return reply["result"]?.jsonObject?.get("instructions")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw McpAgentException("the platform sent no MCP instructions")
+        val result = reply["result"] as? JsonObject ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
+        return when (val instructions = result["instructions"]) {
+            null, JsonNull -> null
+            is JsonPrimitive -> instructions.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+            else -> throw McpAgentException("the MCP handshake answered with an unreadable body")
+        }
     }
 
-    /** The JSON-RPC response of the `initialize` request is the last `data` event of the stream. */
-    private fun lastEventStreamMessage(body: String): JsonObject = body.lineSequence()
+    private fun read(response: HttpResponse<InputStream>, body: AtomicReference<InputStream?>): JsonObject {
+        body.set(response.body())
+        response.body().use { input ->
+            if (response.statusCode() !in 200..299) throw McpAgentException("the MCP handshake answered HTTP ${response.statusCode()}")
+            val isEventStream = response.headers().firstValue(PlatformHeader.CONTENT_TYPE.wireName).orElse("").startsWith("text/event-stream")
+            val reply = if (isEventStream) firstEventStreamAnswer(input) else runCatching {
+                json.parseToJsonElement(input.readAllBytes().toString(Charsets.UTF_8)).jsonObject
+            }.getOrNull()
+            return reply ?: throw McpAgentException("the MCP handshake answered with an unreadable body")
+        }
+    }
+
+    /** The JSON-RPC response of the `initialize` request is the first `data` event with its id. Other events are skipped. */
+    private fun firstEventStreamAnswer(input: InputStream): JsonObject? = input.bufferedReader().lineSequence()
         .filter { it.startsWith("data:") }
-        .map { json.parseToJsonElement(it.removePrefix("data:").trim()).jsonObject }
-        .last { it["id"] == JsonPrimitive(INITIALIZE_ID) }
+        .mapNotNull { line -> runCatching { json.parseToJsonElement(line.removePrefix("data:").trim()).jsonObject }.getOrNull() }
+        .firstOrNull { it["id"] == JsonPrimitive(INITIALIZE_ID) }
 
     private companion object {
-        val TIMEOUT: Duration = Duration.ofSeconds(15)
         const val INITIALIZE_ID = 1
         const val PROTOCOL_VERSION = "2025-03-26"
 

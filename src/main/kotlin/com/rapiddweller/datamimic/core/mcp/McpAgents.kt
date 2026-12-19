@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -85,15 +86,19 @@ class JunieAgent(
     override fun unregister() = config.unregister()
 
     private fun publishGuidance(server: McpServer): List<String> {
-        val text = try {
-            guidanceText(guidance.instructions(server))
+        val instructions = try {
+            guidance.instructions(server)
         } catch (e: McpAgentException) {
+            return listOf(guidanceNotUpdated(e))
+        }
+        if (instructions == null) {
             return buildList {
                 removePluginExclusiveGuidance()?.let(::add)
                 removePluginRoutingRule()?.let(::add)
-                add(guidanceUnavailable(e))
+                add(GUIDANCE_MISSING)
             }
         }
+        val text = guidanceText(instructions)
         if (hasLegacyGuidance()) {
             return buildList {
                 removePluginExclusiveGuidance()?.let(::add)
@@ -245,6 +250,7 @@ class JunieAgent(
         private val PREVIOUS_GUIDANCE_SHA256 = setOf(
             "f0c4a6749a799308a8dfde8f9a9029edf10c91ce5a505e6eba6dde52ed946a9c",
             "d05d24833016f23cc20ec3fab5461286b78c82746704bf67c125fa28796c2917",
+            // The last packaged ROUTING_RULE of version 0.5.0: routing lines, packaged workflow, closing lines.
             "fcdad46c87eb38bd59df12f984e97dc8c4c006cc6ff853b527ccb9c004b74235",
         )
     }
@@ -287,16 +293,22 @@ class AiAssistantAgent(
     }
 
     private fun publishGuidance(server: McpServer): List<String> {
-        val text = try {
-            guidanceText(guidance.instructions(server))
+        val instructions = try {
+            guidance.instructions(server)
         } catch (e: McpAgentException) {
-            return listOfNotNull(removeGuidance(), guidanceUnavailable(e))
+            return listOf(guidanceNotUpdated(e))
         }
+        if (instructions == null) return listOfNotNull(removeGuidance(), GUIDANCE_MISSING)
+        val text = guidanceText(instructions)
         guidanceProblem()?.let { return listOf(it) }
         if (runCatching { guidanceFile.takeIf(Files::isRegularFile)?.readText() }.getOrNull() != text) {
             if (git.isTracked(GUIDANCE_PATH)) return listOf("$GUIDANCE_PATH is tracked by Git, so the plugin leaves it unchanged.")
-            Files.createDirectories(guidanceFile.parent)
-            Files.writeString(guidanceFile, text)
+            try {
+                Files.createDirectories(guidanceFile.parent)
+                Files.writeString(guidanceFile, text)
+            } catch (e: IOException) {
+                return listOf("$GUIDANCE_PATH cannot be written (${e.javaClass.simpleName}); the MCP configuration is still published.")
+            }
             filesChanged()
         }
         excludeLocally(projectDir, git, GUIDANCE_PATH)
@@ -307,6 +319,10 @@ class AiAssistantAgent(
     private fun guidanceProblem(): String? = when {
         listOf(".aiassistant", ".aiassistant/rules", GUIDANCE_PATH).any { Files.isSymbolicLink(projectDir.resolve(it)) } ->
             "$GUIDANCE_PATH or its parent is a symbolic link; it was left unchanged."
+        listOf(".aiassistant", ".aiassistant/rules").any {
+            val directory = projectDir.resolve(it)
+            Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        } -> "$GUIDANCE_PATH has a parent that is not a directory; it was left unchanged."
         Files.exists(guidanceFile, java.nio.file.LinkOption.NOFOLLOW_LINKS) && !isPluginOwned() ->
             "$GUIDANCE_PATH already contains user guidance; it was left unchanged."
         else -> null
@@ -336,8 +352,9 @@ class AiAssistantAgent(
 private const val GUIDANCE_MARKER = "<!-- datamimic-jetbrains: managed guidance -->"
 
 /**
- * The guidance file of every agent: the platform's [instructions] between the plugin's routing lines. The marker
- * tells a later run that the plugin wrote the file, because the platform text changes with its version.
+ * The guidance file of every agent: the plugin's IDE routing lines, then the platform's [instructions]. The platform
+ * text owns every other policy. The marker tells a later run that the plugin wrote the file, because the platform
+ * text changes with its version.
  */
 internal fun guidanceText(instructions: String): String = """
     |$GUIDANCE_MARKER
@@ -350,18 +367,16 @@ internal fun guidanceText(instructions: String): String = """
     |
     |## Connected DATAMIMIC MCP workflow
     |
-    |""".trimMargin() + instructions + """
-    |
-    |
-    |Never start data generation or execute the project through agent tools. Generation is an explicit user action through the IDE's DATAMIMIC Generation Run configuration or the Platform UI.
-    |
-    |If the `datamimic_*` tools are unavailable, stop and ask the user to sign in or reconnect the DATAMIMIC project.
-    |""".trimMargin()
+    |""".trimMargin() + instructions + "\n"
 
 internal fun isPluginGuidance(content: String): Boolean = content.startsWith(GUIDANCE_MARKER)
 
-private fun guidanceUnavailable(reason: McpAgentException) =
-    "DATAMIMIC agent guidance was not published: ${reason.message}. Reconnect the project to try again."
+private const val GUIDANCE_MISSING =
+    "DATAMIMIC agent guidance was not published: the platform sent no MCP instructions. The plugin removed the guidance that it wrote earlier."
+
+/** A failed handshake keeps the guidance that is there; only a platform without instructions removes it. */
+private fun guidanceNotUpdated(reason: McpAgentException) =
+    "DATAMIMIC agent guidance was not updated: ${reason.message}. The plugin kept the earlier guidance. Reconnect the project to try again."
 
 private fun sha256(content: String): String =
     HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8)))
