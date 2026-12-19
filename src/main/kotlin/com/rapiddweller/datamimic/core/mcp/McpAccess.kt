@@ -87,11 +87,8 @@ class ProjectTokensApi(private val http: PlatformHttp) {
     fun boundTo(origin: PlatformOrigin) = ProjectTokensApi(http.pinnedTo(origin))
     fun assertCurrent() = http.assertCurrentSession()
     fun accountId(): Long = json.decodeFromString<PlatformUser>(http.getJson("/api/v2/me")).id
-    fun roles(projectId: String): List<String> {
-        val roles = json.decodeFromString<TokenAccess>(http.getJson("/api/v2/projects/${encode(projectId)}/access")).roles
-        require(roles.all { it in listOf("viewer", "runner", "editor") }) { "The platform returned an unknown token role." }
-        return roles
-    }
+    fun roles(projectId: String): List<String> =
+        json.decodeFromString<TokenAccess>(http.getJson("/api/v2/projects/${encode(projectId)}/access")).roles
     fun list(projectId: String): Map<String, Instant> =
         json.decodeFromString(ListSerializer(TokenMetadata.serializer()), http.getJson(base(projectId)))
             .associate { it.name to parsePlatformInstant(it.expirationDate) }

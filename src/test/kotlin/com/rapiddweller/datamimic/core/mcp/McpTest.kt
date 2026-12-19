@@ -255,6 +255,15 @@ class McpTest {
     }
 
     @Test
+    fun `a token role that the plugin does not know is ignored`() {
+        platform.tokenRoles = listOf("viewer", "analyst", "runner")
+
+        access.server(platform.origin, "p1")
+
+        assertEquals(listOf("runner"), platform.tokenCreateRoles)
+    }
+
+    @Test
     fun `a role change replaces the token and retires the one with the earlier role`() {
         val first = access.server(platform.origin, "p1")
         platform.tokenRoles = listOf("viewer", "runner")
