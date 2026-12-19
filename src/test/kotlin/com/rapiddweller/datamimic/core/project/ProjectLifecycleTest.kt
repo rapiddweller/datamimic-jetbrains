@@ -26,15 +26,10 @@ import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import java.io.IOException
 import java.net.http.HttpClient
 import java.nio.file.Files
-import java.time.Instant
 import java.util.Collections
-import java.util.concurrent.CountDownLatch
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -43,7 +38,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -60,8 +54,7 @@ class ProjectLifecycleTest {
     private val http = HttpClient.newHttpClient()
     private val sessions = SessionService(http, { stored }, { stored = it })
     private val transport = PlatformHttp(http, sessions, "binding-1")
-    // WHY: a failing report ends its job on purpose. The test reads the failure from the job.
-    private val scope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
+    private val scope = CoroutineScope(SupervisorJob())
     private val secrets = mutableMapOf<String, String>()
     private val access by lazy {
         McpAccess(
@@ -79,7 +72,6 @@ class ProjectLifecycleTest {
     /** What happened, in order: token requests, agent registrations and removals, and the logout. */
     private val events: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val cleanupFailures: MutableList<List<AgentFailure>> = Collections.synchronizedList(mutableListOf())
-    private var reportFailure: RuntimeException? = null
 
     private val lifecycle by lazy {
         ProjectLifecycle(
@@ -89,18 +81,13 @@ class ProjectLifecycleTest {
             },
             publishMcp = { identity, root, completeSetup, publish ->
                 events += "token completeSetup=$completeSetup"
-                // WHY: the fake platform serves tokens for p1 only.
-                if (identity.projectId == "p2") return@ProjectLifecycle McpServer("https://platform.test/mcp", emptyMap(), Instant.now().plusSeconds(86_400)).also(publish)
                 access.publish(identity.origin, identity.projectId, root.toString(), completeSetup, publish)
             },
             logout = {
                 events += "logout"
                 sessions.logout()
             },
-            cleanupFailed = {
-                cleanupFailures += it
-                reportFailure?.let { failure -> throw failure }
-            },
+            cleanupFailed = { cleanupFailures += it },
         )
     }
 
@@ -127,13 +114,11 @@ class ProjectLifecycleTest {
         }
     }
 
-    private val secondIdentity by lazy { FolderIdentity(platform.origin, "p2", "Project Two") }
-
     private inner class Window(
         override val folder: ProjectFolder,
-        override val identity: FolderIdentity = this@ProjectLifecycleTest.identity,
         private val agents: () -> List<McpAgent>,
     ) : ProjectWindow {
+        override val identity: FolderIdentity = this@ProjectLifecycleTest.identity
         val reports: MutableList<ProjectEvent> = Collections.synchronizedList(mutableListOf())
 
         override fun agents(): List<McpAgent> = agents.invoke()
@@ -225,93 +210,6 @@ class ProjectLifecycleTest {
         assertEquals("agent discovery failed", (window.reports.single() as ProjectEvent.ActivationFailed).message)
         awaitState(ProjectState.Inactive)
         assertNull(lifecycle.workspace("p1"))
-    }
-
-    @Test
-    fun `a throwing report callback does not stop the close - state and drain finish first, then the exception reaches the caller`() {
-        runBlocking { lifecycle.prepareOpen(identity, folder, Agent("Junie", failUnregister = true)) }
-        reportFailure = IllegalStateException("notification failed")
-
-        val thrown = assertThrows(IllegalStateException::class.java) { runBlocking { lifecycle.closeAll() } }
-
-        assertEquals("notification failed", thrown.message)
-        assertEquals(ProjectState.Inactive, lifecycle.state("p1").value)
-        assertNull(lifecycle.workspace("p1"))
-        assertEquals(listOf(listOf(AgentFailure("Junie", "Junie configuration is read-only"))), cleanupFailures)
-    }
-
-    @Test
-    fun `a throwing report callback at session expiry does not stop the other projects - the exception reaches the scope`() {
-        val secondFolder = ProjectFolder(temp.newFolder("p2").toPath())
-        folder.initializeIdentity(identity)
-        secondFolder.initializeIdentity(secondIdentity)
-        runBlocking {
-            lifecycle.activate(Window(folder) { listOf(Agent("Junie One", failUnregister = true)) })
-            lifecycle.activate(Window(secondFolder, secondIdentity) { listOf(Agent("Junie Two", failUnregister = true)) })
-        }
-        reportFailure = IllegalStateException("notification failed")
-
-        val job = lifecycle.sessionExpired()
-        var cause: Throwable? = null
-        job.invokeOnCompletion { cause = it }
-        runBlocking { job.join() }
-
-        assertEquals("notification failed", cause?.message)
-        assertEquals(ProjectState.Suspended, lifecycle.state("p1").value)
-        assertEquals(ProjectState.Suspended, lifecycle.state("p2").value)
-        assertEquals(
-            setOf(AgentFailure("Junie One", "Junie One configuration is read-only"), AgentFailure("Junie Two", "Junie Two configuration is read-only")),
-            cleanupFailures.flatten().toSet(),
-        )
-    }
-
-    @Test
-    fun `a sign-in connects every waiting project`() {
-        val secondFolder = ProjectFolder(temp.newFolder("p2").toPath())
-        folder.initializeIdentity(identity)
-        secondFolder.initializeIdentity(secondIdentity)
-        runBlocking {
-            lifecycle.activate(Window(folder) { listOf(Agent("Junie One")) })
-            lifecycle.activate(Window(secondFolder, secondIdentity) { listOf(Agent("Junie Two")) })
-            lifecycle.sessionExpired().join()
-            lifecycle.signedIn(platform.origin).join()
-        }
-
-        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
-        assertEquals(ProjectState.Active, lifecycle.state("p2").value)
-    }
-
-    @Test
-    fun `a report failure does not replace the failure of the open that it follows`() {
-        folder.initializeIdentity(identity)
-        val registering = CountDownLatch(1)
-        val proceed = CountDownLatch(1)
-        val junie = object : McpAgent {
-            override val displayName = "Junie"
-            override fun register(server: McpServer): List<String> {
-                registering.countDown()
-                proceed.await()
-                return emptyList()
-            }
-            override fun unregister() = throw IOException("read-only")
-        }
-        reportFailure = IllegalStateException("notification failed")
-        var opened: Throwable? = null
-        val open = scope.launch {
-            try {
-                lifecycle.prepareOpen(identity, folder, junie)
-            } catch (e: Throwable) {
-                opened = e
-            }
-        }
-
-        registering.await()
-        open.cancel()
-        proceed.countDown()
-        runBlocking { open.join() }
-
-        assertTrue(opened is CancellationException)
-        assertEquals(listOf("notification failed"), opened?.suppressed?.map { it.message })
     }
 
     @Test

@@ -4,7 +4,6 @@
 
 package com.rapiddweller.datamimic.ide.generation
 
-import com.rapiddweller.datamimic.core.PlatformErrorCode
 import com.rapiddweller.datamimic.core.generation.BlockReason
 import com.rapiddweller.datamimic.core.generation.GenerationReadiness
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
@@ -51,7 +50,6 @@ class GenerationLauncherTest {
         assertEquals(texts.size, texts.toSet().size)
         assertEquals(BlockReason.entries.size, BlockReason.entries.map { it.code }.toSet().size)
         assertTrue(blockedText(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "offline")).endsWith("offline"))
-        assertTrue(blockedText(GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, "Busy", PlatformErrorCode.CONFLICT)).endsWith("Busy (CONFLICT)"))
         assertTrue(blockedText(GenerationReadiness.Blocked(BlockReason.SYNC_TIMEOUT, "60")).contains("did not finish in 60 s"))
     }
 }

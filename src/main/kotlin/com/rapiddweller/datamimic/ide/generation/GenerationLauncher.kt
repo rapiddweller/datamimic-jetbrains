@@ -97,8 +97,7 @@ internal fun startGeneration(
 /** The text for each [BlockReason]. */
 internal fun blockedText(blocked: GenerationReadiness.Blocked): String = when (blocked.reason) {
     BlockReason.NOT_SIGNED_IN -> "Sign in before starting generation."
-    BlockReason.SYNC_FAILED ->
-        "The plugin cannot sync the files with the platform, so the run can use old files. ${blocked.detail.orEmpty()}${blocked.code?.let { " ($it)" }.orEmpty()}".trim()
+    BlockReason.SYNC_FAILED -> "The plugin cannot sync the files with the platform, so the run can use old files. ${blocked.detail.orEmpty()}".trim()
     BlockReason.SYNC_TIMEOUT -> "The sync with the platform did not finish in ${blocked.detail} s, so the run can use old files. Try again."
     BlockReason.SYNC_CANCELLED -> "The project closed before the sync with the platform finished."
 }

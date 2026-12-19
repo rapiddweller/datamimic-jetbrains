@@ -4,8 +4,6 @@
 
 package com.rapiddweller.datamimic.core.generation
 
-import com.rapiddweller.datamimic.core.PlatformErrorCode
-import com.rapiddweller.datamimic.core.PlatformException
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.SyncIssue
 import com.rapiddweller.datamimic.core.workspace.SyncResult
@@ -38,10 +36,9 @@ sealed interface GenerationReadiness {
 
     /**
      * The sync state is not known. A run must not start. [reason] tells why. [detail] is the error text of
-     * [BlockReason.SYNC_FAILED] or the wait of [BlockReason.SYNC_TIMEOUT] in seconds. [code] is the platform error code
-     * of a [BlockReason.SYNC_FAILED] that the platform answered.
+     * [BlockReason.SYNC_FAILED] or the wait of [BlockReason.SYNC_TIMEOUT] in seconds.
      */
-    data class Blocked(val reason: BlockReason, val detail: String? = null, val code: PlatformErrorCode? = null) : GenerationReadiness
+    data class Blocked(val reason: BlockReason, val detail: String? = null) : GenerationReadiness
 }
 
 /** Why a generation cannot start. The [code] is stable, so logs and tests do not depend on the wording of the UI. */
@@ -142,7 +139,7 @@ class GenerationService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            return GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, generationErrorText(e), (e as? PlatformException)?.code)
+            return GenerationReadiness.Blocked(BlockReason.SYNC_FAILED, generationErrorText(e))
         }
         return when (result) {
             SyncResult.Completed -> GenerationReadiness.Ready
