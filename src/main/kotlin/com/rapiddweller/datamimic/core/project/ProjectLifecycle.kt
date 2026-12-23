@@ -141,6 +141,9 @@ class ProjectLifecycle(
         var renewal: Job? = null
         var reconnect: Job? = null
         val schedule = McpRenewalSchedule(clock)
+
+        /** [projectGone] stopped the workspace. The project does not connect again until it closes. */
+        var gone = false
     }
 
     fun state(projectId: String): StateFlow<ProjectState> = project(projectId).state.asStateFlow()
@@ -260,6 +263,24 @@ class ProjectLifecycle(
         }
     }
 
+    /**
+     * The platform does not have [projectId] now, or the user lost access to it. The workspace stops its sync and its
+     * live updates, and it forgets its edit locks. The local files stay. The agents stay until the last window closes.
+     * A later sign-in does not start the workspace again; the window must close and open again.
+     */
+    fun projectGone(projectId: String): Job = scope.launch {
+        val project = synchronized(lock) { projects[projectId] } ?: return@launch
+        project.mutex.withLock {
+            if (project.state.value == ProjectState.Inactive || project.state.value == ProjectState.Closing) return@withLock
+            project.gone = true
+            // WHY: a token renewal for a deleted project only fails and retries.
+            project.renewal?.cancel()
+            project.reconnect?.cancel()
+            project.schedule.reset()
+            registry.value(projectId)?.beginShutdown(release = false)
+        }
+    }
+
     /** True when open workspaces belong to another platform than [origin]. A sign-in to [origin] must close them first. */
     fun belongsToOtherPlatform(origin: PlatformOrigin): Boolean = synchronized(lock) { workspacesOrigin.let { it != null && it != origin } }
 
@@ -310,6 +331,7 @@ class ProjectLifecycle(
 
     /** Returns true when it published to the agents. */
     private suspend fun connectLocked(project: Project): Boolean {
+        if (project.gone) return false
         val window = owner(project) ?: return false
         val origin = signedIn ?: return false
         if (origin != window.identity.origin) {
@@ -378,6 +400,7 @@ class ProjectLifecycle(
         val self = currentCoroutineContext()[Job]
         listOf(project.renewal, project.reconnect).forEach { if (it !== self) it?.cancel() }
         project.schedule.reset()
+        project.gone = false
         project.state.value = ProjectState.Closing
         project.connection?.let { report(withContext(Dispatchers.IO) { it.unregisterAgents() }) }
         project.connection = null

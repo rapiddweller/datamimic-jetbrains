@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+- Tell the user when the platform no longer has the project of a local folder. Before, the folder stayed on the disk without a message, and an open window only said that the platform "refused live lock updates". Now the plugin compares the folders under `~/DATAMIMIC` with the project list after a sign-in, when the tool window loads, and when an open window gets 403 or 404. For a project that is not in the list, it asks the platform for the project. A notification then says that the project was deleted, or that you have no access to it now.
+- Offer *Move to Trash…*, *Keep Local Copy* and *Show in Finder* (or the name that your system uses) in this notification. *Move to Trash…* lists the files that are not on the platform, closes the windows of the folder, and moves it to the system Trash. When the system has no Trash, the plugin keeps the folder. *Keep Local Copy* is kept after an IDE restart.
+- Stop the sync retries and the live updates of an open project that the platform no longer has. The local files stay. Before, each save started a sync pass that failed again.
+- Stop the live updates when the platform answers 404 for a project. Before, the plugin tried to connect again without end.
+
 ## [0.8.1]
 
 Use the new plugin icon, and describe the agent tools of DATAMIMIC Platform 5.0.

@@ -25,7 +25,35 @@ private data class ProjectSearchResponse(val data: List<PlatformProject>, val me
     data class Pagination(@SerialName("next_page_num") val nextPage: Int? = null)
 }
 
+/** Whether the signed-in user can reach a platform project now. */
+enum class ProjectAvailability {
+    AVAILABLE,
+
+    /** The platform answered 404: the project was deleted. */
+    DELETED,
+
+    /** The platform answered 403: the project exists, but the user has no access to it now. */
+    NO_ACCESS,
+}
+
 class ProjectsApi(private val http: PlatformHttp) {
+    /**
+     * Asks the platform for one project. Only a 404 or a 403 makes the project unavailable.
+     *
+     * @throws Exception for any other failure, for example when the platform is offline. The caller then knows nothing.
+     */
+    fun availability(projectId: String): ProjectAvailability =
+        try {
+            http.send(HttpMethod.GET, "/api/v2/projects/${encode(projectId)}")
+            ProjectAvailability.AVAILABLE
+        } catch (e: PlatformException) {
+            when (e.status) {
+                NOT_FOUND -> ProjectAvailability.DELETED
+                FORBIDDEN -> ProjectAvailability.NO_ACCESS
+                else -> throw e
+            }
+        }
+
     /** All projects visible to the signed-in user, most recently edited first. */
     fun list(): List<PlatformProject> {
         val projects = mutableListOf<PlatformProject>()
@@ -42,5 +70,10 @@ class ProjectsApi(private val http: PlatformHttp) {
             check(next > page) { "Project search returned invalid pagination (page $page → $next)." }
             page = next
         }
+    }
+
+    private companion object {
+        const val FORBIDDEN = 403
+        const val NOT_FOUND = 404
     }
 }

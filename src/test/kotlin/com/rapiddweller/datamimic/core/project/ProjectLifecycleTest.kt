@@ -228,6 +228,43 @@ class ProjectLifecycleTest {
     }
 
     @Test
+    fun `a project that is gone stops its workspace, stays stopped after a sign-in, and connects again after the window reopens`() {
+        folder.initializeIdentity(identity)
+        val window = Window(folder) { listOf(Agent("Junie")) }
+        runBlocking { lifecycle.activate(window) }
+        val session = checkNotNull(lifecycle.workspace("p1"))
+        val renewals = platform.tokenCreateCalls
+
+        runBlocking { lifecycle.projectGone("p1").join() }
+        Thread.sleep(200)
+        val treeReads = platform.treeReads
+        session.requestSync()
+        runBlocking { lifecycle.signedIn(platform.origin).join() }
+        Thread.sleep(300)
+
+        assertEquals("a stopped workspace does not sync", treeReads, platform.treeReads)
+        assertEquals("the stopped workspace is not replaced", session, lifecycle.workspace("p1"))
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
+        assertEquals("no new token for a gone project", renewals, platform.tokenCreateCalls)
+
+        runBlocking { lifecycle.deactivate(window) }
+        awaitState(ProjectState.Inactive)
+        assertNull(lifecycle.workspace("p1"))
+
+        runBlocking { lifecycle.activate(Window(folder) { listOf(Agent("Junie")) }) }
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
+        assertTrue(lifecycle.workspace("p1") !== session)
+    }
+
+    @Test
+    fun `a gone project that is not open in this IDE changes nothing`() {
+        runBlocking { lifecycle.projectGone("p1").join() }
+
+        assertEquals(ProjectState.Inactive, lifecycle.state("p1").value)
+        assertNull(lifecycle.workspace("p1"))
+    }
+
+    @Test
     fun `the session expires, then the user signs in again - the agents come back with the same token`() {
         folder.initializeIdentity(identity)
         val window = Window(folder) { listOf(Agent("Claude Code"), Agent("Junie")) }

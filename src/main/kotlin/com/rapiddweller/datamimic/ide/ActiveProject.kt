@@ -117,6 +117,12 @@ class ActiveProject(private val project: Project, private val scope: CoroutineSc
                 when (update) {
                     is WorkspaceUpdate.MissingLocally -> showMissing(session, update.paths)
                     is WorkspaceUpdate.SyncProblem -> notify(update.message, NotificationType.WARNING)
+                    WorkspaceUpdate.ProjectUnavailable -> {
+                        project.refreshDatamimicBanners()
+                        val target = identity
+                        val local = folder
+                        if (target != null && local != null) platform.localCopies.checkOpen(target, local)
+                    }
                     is WorkspaceUpdate.FileChanged, is WorkspaceUpdate.StreamChanged, WorkspaceUpdate.TreeChanged ->
                         project.refreshDatamimicBanners()
                 }

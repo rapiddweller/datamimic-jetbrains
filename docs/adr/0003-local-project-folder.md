@@ -67,6 +67,13 @@ flowchart LR
 - **Read-only platform files** (shared from global projects) are written read-only and restored if changed.
 - **Safety at the boundary.** Platform paths are checked segment by segment, must stay inside the folder and must
   not pass through a link. Names that differ only in case are skipped and reported.
+- **A project that is gone.** After a sign-in, after the tool window lists the projects, and after a 403 or 404 in an
+  open window, the plugin compares the local copies of the current platform with the project list. For a project
+  that is not in the list, it asks `GET /api/v2/projects/{id}`. Only a 404 (deleted) or a 403 (no access) shows a
+  notification with *Move to Trash…*, *Keep Local Copy* and the action that reveals the folder. The workspace of an
+  open window then stops its sync and its live updates; the local files stay. *Move to Trash…* lists the files that
+  are not on the platform, closes the windows of the folder, and uses the system Trash, never a permanent delete
+  (#106).
 - **Writes** go to a temporary file in `.datamimic/tmp` and are moved into place before their base is recorded. A
   failed local write therefore never advances the known platform version.
 

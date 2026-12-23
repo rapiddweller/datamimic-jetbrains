@@ -30,7 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Where platform projects are kept on this computer. */
-private val PROJECTS_HOME: Path = Path.of(System.getProperty("user.home"), "DATAMIMIC")
+internal val PROJECTS_HOME: Path = Path.of(System.getProperty("user.home"), "DATAMIMIC")
 
 private val LOG = logger<OpenPlatformProjectAction>()
 

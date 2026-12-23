@@ -222,7 +222,7 @@ class PlatformFileBanner : EditorNotificationProvider, DumbAware {
             }
             is FileNotice.LiveUpdatesDown -> EditorNotificationPanel(editor, EditorNotificationPanel.Status.Warning).apply {
                 text(liveUpdatesText(notice.state))
-                if (notice.state == StreamState.UNAVAILABLE || notice.state == StreamState.REFUSED) {
+                if (notice.state == StreamState.UNAVAILABLE || notice.state == StreamState.REFUSED || notice.state == StreamState.NOT_FOUND) {
                     createActionLabel("Reconnect") { synced.session.start() }
                 }
             }
@@ -244,8 +244,11 @@ class PlatformFileBanner : EditorNotificationProvider, DumbAware {
     private fun liveUpdatesText(state: StreamState): String = when (state) {
         StreamState.SUPERSEDED -> "Live lock updates moved to another connection of this IDE. Reopen the project to see who edits what."
         StreamState.UNAVAILABLE -> "Live lock updates are unavailable. Your changes are kept here and uploaded when possible."
-        StreamState.REFUSED -> "The platform refused live lock updates for this project, so nobody sees that you edit here. Your changes are kept and uploaded when possible."
-        StreamState.IDLE, StreamState.CONNECTING, StreamState.LIVE, StreamState.CLOSED -> "Connecting to live lock updates…"
+        StreamState.REFUSED ->
+            "The platform refused live lock updates for this project. You can have no access to it now. Your changes are kept here."
+        StreamState.NOT_FOUND -> "The platform does not have this project now. Your changes are kept only in this folder."
+        StreamState.CLOSED -> "DATAMIMIC does not sync this project now. Your changes are kept only in this folder."
+        StreamState.IDLE, StreamState.CONNECTING, StreamState.LIVE -> "Connecting to live lock updates…"
     }
 }
 

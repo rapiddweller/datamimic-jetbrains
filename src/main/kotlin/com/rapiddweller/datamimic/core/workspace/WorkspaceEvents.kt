@@ -92,6 +92,9 @@ enum class StreamState {
 
     /** The platform refused the connection (access denied); retrying on its own would only be refused again. */
     REFUSED,
+
+    /** The platform does not know the project (HTTP 404), for example because someone deleted it. The stream stops. */
+    NOT_FOUND,
     SUPERSEDED,
     CLOSED,
 }
@@ -134,7 +137,7 @@ class WorkspaceEventStream(
         if (closed) return
         onScheduler {
             if (closed) return@onScheduler
-            if (state != StreamState.IDLE && state != StreamState.UNAVAILABLE && state != StreamState.REFUSED) return@onScheduler
+            if (state !in RESTARTABLE) return@onScheduler
             reconnect?.cancel(false)
             attempt = 0
             setState(StreamState.CONNECTING)
@@ -178,6 +181,8 @@ class WorkspaceEventStream(
             }
             // WHY: the platform refuses before accepting, which reaches the client as HTTP 403, not a close code.
             FORBIDDEN -> setState(StreamState.REFUSED)
+            // WHY: a retry cannot bring back a deleted project; the user decides what happens to the folder.
+            NOT_FOUND -> setState(StreamState.NOT_FOUND)
             else -> scheduleReconnect()
         }
     }
@@ -222,7 +227,7 @@ class WorkspaceEventStream(
         }
     }
 
-    /** Repeats the final delay until the platform answers; only a refusal, a newer stream or [close] end retries. */
+    /** Repeats the final delay until the platform answers; only a refusal, a 404, a newer stream or [close] end retries. */
     private fun scheduleReconnect() {
         if (closed || state == StreamState.SUPERSEDED) return
         val delay = reconnectDelaysMs.getOrElse(attempt++) { reconnectDelaysMs.last() }
@@ -299,8 +304,11 @@ class WorkspaceEventStream(
     private companion object {
         const val UNAUTHORIZED = 401
         const val FORBIDDEN = 403
+        const val NOT_FOUND = 404
         /** Sent by the platform when the same client binding opened a newer stream for this project. */
         const val CLIENT_BINDING_SUPERSEDED = 4001
+        /** The states from which [start] connects again. */
+        val RESTARTABLE = setOf(StreamState.IDLE, StreamState.UNAVAILABLE, StreamState.REFUSED, StreamState.NOT_FOUND)
         val RECONNECT_DELAYS_MS = listOf(250L, 500L, 1_000L, 5_000L, 15_000L, 30_000L)
     }
 }

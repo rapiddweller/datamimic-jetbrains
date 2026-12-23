@@ -14,6 +14,10 @@ import com.rapiddweller.datamimic.core.SessionService
 import com.rapiddweller.datamimic.core.json
 import com.rapiddweller.datamimic.core.orThrow
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -88,6 +92,22 @@ class WorkspaceTest {
     fun tearDown() {
         scope.cancel()
         platform.close()
+    }
+
+    @Test
+    fun `a sync pass that gets 403 or 404 for the project reports the project as unavailable`() {
+        for (status in listOf(404, 403)) {
+            val session = WorkspaceSession("p1", folder, workspace, LocksApi(transport), http, sessions, "binding-1", scope, NoEditor)
+            val reported = scope.async(start = CoroutineStart.UNDISPATCHED) {
+                session.updates.first { it == WorkspaceUpdate.ProjectUnavailable }
+            }
+            platform.treeRefusal = status
+
+            session.requestSync()
+
+            runBlocking { withTimeout(5_000) { reported.await() } }
+            runBlocking { session.beginShutdown(release = false).await() }
+        }
     }
 
     @Test

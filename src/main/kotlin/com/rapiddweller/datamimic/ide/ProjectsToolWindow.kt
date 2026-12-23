@@ -163,7 +163,9 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
         loadJob = scope.launch(Dispatchers.EDT) {
             showMessage(PlatformNode.Message("Loading projects…"))
             try {
+                val origin = (platform.state.value as? AuthState.SignedIn)?.origin
                 val projects = withContext(Dispatchers.IO) { platform.projects.list() }
+                origin?.let { platform.localCopies.checkAll(it, projects) }
                 root.removeAllChildren()
                 if (projects.isEmpty()) root.add(PlatformTreeNode(PlatformNode.Message("No projects yet.")))
                 projects.forEach { root.add(PlatformTreeNode(PlatformNode.ProjectNode(it))) }

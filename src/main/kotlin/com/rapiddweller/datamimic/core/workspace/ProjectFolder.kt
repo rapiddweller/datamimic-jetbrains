@@ -141,6 +141,24 @@ class ProjectFolder(root: Path) {
         return files
     }
 
+    /**
+     * The synced local files that the platform does not have in this version, read from disk alone: a file without a
+     * known platform version, or a file whose content differs from it. Use it for a folder without an open session.
+     * A file that cannot be read counts as unsynced.
+     */
+    fun unsyncedFiles(): List<String> {
+        val bases = FileBases(this)
+        return localFiles().filter { (path, file) ->
+            val base = bases.get(path) ?: return@filter true
+            val bytes = try {
+                Files.readAllBytes(file)
+            } catch (_: IOException) {
+                return@filter true
+            }
+            sha256(bytes) != base.sha256
+        }.keys.sorted()
+    }
+
     companion object {
         const val META_DIR = ".datamimic"
         private const val SYNC_LOCK = "sync.lock"

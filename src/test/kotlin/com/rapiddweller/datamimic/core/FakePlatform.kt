@@ -146,6 +146,12 @@ class FakePlatform : AutoCloseable {
     /** The next N tree reads fail with 500. */
     var failingTreeReads = 0
 
+    /** When set, every tree read answers this status (403 or 404), as for a project that is gone. */
+    @Volatile var treeRefusal: Int? = null
+
+    /** The status of `GET /api/v2/projects/p1`: 200, 403, 404 or a server error. */
+    @Volatile var projectReadStatus = 200
+
     /** When set, a tree read waits here before it responds. */
     var treeGate: CountDownLatch? = null
 
@@ -212,6 +218,7 @@ class FakePlatform : AutoCloseable {
         authenticated("/api/v2/projects/p1/workspace/tree") { exchange ->
             treeReads++
             treeGate?.await(5, TimeUnit.SECONDS)
+            treeRefusal?.let { status -> return@authenticated exchange.error(status, if (status == 404) "NOT_FOUND" else "FORBIDDEN", "No project") }
             if (failingTreeReads > 0) {
                 failingTreeReads--
                 return@authenticated exchange.error(500, "INTERNAL_SERVER_ERROR", "Tree temporarily unavailable")
@@ -501,6 +508,14 @@ class FakePlatform : AutoCloseable {
             exchange.respond(200, """{"message":"successfully canceled task.id=generation-1"}""")
         }
         authenticated("/api/v2/projects/p1") { exchange ->
+            if (exchange.requestMethod == "GET" && exchange.requestURI.path == "/api/v2/projects/p1") {
+                return@authenticated when (projectReadStatus) {
+                    200 -> exchange.respond(200, """{"identifier":"p1","name":"P1"}""")
+                    404 -> exchange.error(404, "NOT_FOUND", "Project not found")
+                    403 -> exchange.error(403, "FORBIDDEN", "No access to the project")
+                    else -> exchange.error(projectReadStatus, "INTERNAL_SERVER_ERROR", "Project lookup failed")
+                }
+            }
             if (exchange.requestMethod != "PUT" || exchange.requestURI.path != "/api/v2/projects/p1") return@authenticated exchange.error(404, "NOT_FOUND", "missing")
             projectUpdates += exchange.body()
             Regex(""""lsp":\{"enabled":(true|false)\}""").find(projectUpdates.last())?.let { lspEnabled = it.groupValues[1].toBoolean() }
