@@ -49,7 +49,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** One local copy as the clean-up dialog shows it. */
-private class CleanupItem(val folder: ProjectFolder, val identity: FolderIdentity, val availability: ProjectAvailability, val changes: List<String>)
+private class CleanupItem(val folder: ProjectFolder, val identity: FolderIdentity, val availability: ProjectAvailability, val changes: List<String>, val muted: Boolean)
 
 /**
  * The local copies under `~/DATAMIMIC`: which project each one belongs to, which ones lost their platform project, and
@@ -78,8 +78,8 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
             }
             // WHY: the sync of a gone project only fails and retries; the local files stay.
             orphans.forEach { platform.lifecycle.projectGone(it.identity.projectId) }
-            val kept = keptCopies()
-            val news = orphans.filter { key(it.identity) !in kept && shown.add(key(it.identity)) }
+            val muted = mutedCopies()
+            val news = orphans.filter { key(it.identity) !in muted && shown.add(key(it.identity)) }
             when (news.size) {
                 0 -> Unit
                 1 -> projectNotification(news.single()).notify(null)
@@ -97,7 +97,7 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
                 if (signedInOrigin() != identity.origin) return@launch
                 val orphan = copies.orphan(folder, identity, platform.projects::list, platform.projects::availability) ?: return@launch
                 platform.lifecycle.projectGone(identity.projectId)
-                if (key !in keptCopies() && shown.add(key)) projectNotification(orphan).notify(null)
+                if (key !in mutedCopies() && shown.add(key)) projectNotification(orphan).notify(null)
             } finally {
                 checking.remove(key)
             }
@@ -137,7 +137,7 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
                     if (deleteLocalCopy(null, orphan.folder, identity, onPlatform = false)) notification.expire()
                 }
             })
-            .addAction(NotificationAction.createSimpleExpiring("Keep Local Copy") { keep(listOf(identity)) })
+            .addAction(NotificationAction.createSimpleExpiring("Don't Show Again") { mute(listOf(identity)) })
             .addAction(NotificationAction.createSimple(RevealFileAction.getActionName()) { RevealFileAction.openDirectory(orphan.folder.root) })
     }
 
@@ -148,10 +148,10 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
         val content = "${orphans.size} local copies belong to projects that were deleted on ${origin.value}, " +
             "or that you cannot reach now:<br>$names"
         val notification = group().createNotification("DATAMIMIC local copies not on the platform", content, NotificationType.WARNING)
-            .addAction(NotificationAction.create("Clean Up…") { _, notification ->
+            .addAction(NotificationAction.create("Clean Up Local Copies…") { _, notification ->
                 platform.scope.launch(Dispatchers.EDT) { if (cleanUp(null, origin)) notification.expire() }
             })
-            .addAction(NotificationAction.createSimpleExpiring("Keep Local Copies") { keep(orphans.map { it.identity }) })
+            .addAction(NotificationAction.createSimpleExpiring("Don't Show Again") { mute(orphans.map { it.identity }) })
         // WHY: the copies of one platform share its folder; the user sees them all next to each other there.
         val parent = orphans.map { it.folder.root.parent }.distinct().singleOrNull() ?: base
         return notification.addAction(NotificationAction.createSimple(RevealFileAction.getActionName()) { RevealFileAction.openDirectory(parent) })
@@ -214,9 +214,10 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
     private fun cleanupItems(origin: PlatformOrigin): List<CleanupItem> {
         val projects = platform.projects.list()
         val gone = copies.orphans(origin, { projects }, platform.projects::availability).associateBy { it.folder.root }
+        val muted = mutedCopies()
         return copies.folders(origin).map { (folder, identity) ->
             val availability = gone[folder.root]?.availability ?: ProjectAvailability.AVAILABLE
-            CleanupItem(folder, identity, availability, localChanges(folder, identity.projectId))
+            CleanupItem(folder, identity, availability, localChanges(folder, identity.projectId), key(identity) in muted)
         }.sortedWith(compareBy({ it.availability == ProjectAvailability.AVAILABLE }, { it.identity.projectName.lowercase() }))
     }
 
@@ -271,13 +272,13 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
         return windows.all(manager::closeAndDispose)
     }
 
-    // ---- Kept copies ----
+    // ---- Muted copies: no notification, the tool window still lists them ----
 
-    private fun keep(identities: List<FolderIdentity>) {
-        PropertiesComponent.getInstance().setList(KEPT_KEY, (keptCopies() + identities.map(::key)).distinct())
+    private fun mute(identities: List<FolderIdentity>) {
+        PropertiesComponent.getInstance().setList(MUTED_KEY, (mutedCopies() + identities.map(::key)).distinct())
     }
 
-    private fun keptCopies(): List<String> = PropertiesComponent.getInstance().getList(KEPT_KEY).orEmpty()
+    private fun mutedCopies(): List<String> = PropertiesComponent.getInstance().getList(MUTED_KEY).orEmpty()
 
     // ---- Helpers ----
 
@@ -305,7 +306,8 @@ class LocalCopyCleanup internal constructor(private val platform: DatamimicPlatf
 
     private companion object {
         val LOG = logger<LocalCopyCleanup>()
-        const val KEPT_KEY = "datamimic.keptLocalCopies"
+        // The old name stays, so the copies that a user muted before stay muted.
+        const val MUTED_KEY = "datamimic.keptLocalCopies"
         const val SUMMARY_LISTED = 5
         const val LISTED = 20
         const val CLOSE_TIMEOUT_MS = 30_000L
@@ -329,12 +331,12 @@ internal fun changesText(count: Int): String = when (count) {
     else -> "$count files not on the platform"
 }
 
-/** Lists the local copies of one platform with a check box each; the copies whose project is gone are checked. */
+/** Lists the local copies of one platform with a check box each. A gone copy is checked, unless its notification is off. */
 private class CleanupDialog(project: Project?, items: List<CleanupItem>) : DialogWrapper(project) {
     private val list = CheckBoxList<CleanupItem>().apply {
         items.forEach { item ->
-            val text = "${item.identity.projectName}  —  ${goneText(item.availability)}, ${changesText(item.changes.size)}"
-            addItem(item, text, item.availability != ProjectAvailability.AVAILABLE)
+            val text = "${item.identity.projectName}  —  ${goneText(item.availability)}, ${changesText(item.changes.size)}" + if (item.muted) ", notification off" else ""
+            addItem(item, text, item.availability != ProjectAvailability.AVAILABLE && !item.muted)
         }
     }
 

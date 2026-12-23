@@ -77,8 +77,8 @@ flowchart LR
   whether the platform has newer files. Gone copies show in the group *Not on the platform*. *Download* syncs a
   project into its folder without a window and without agents; the folder then does not sync until a window opens
   it. *Delete Local Copy…* and *Clean Up Local Copies…* list the files that are not on the platform, close the windows
-  of the folder, and use the system Trash, never a permanent delete. The clean-up selects only the gone copies first
-  (#106).
+  of the folder, and use the system Trash, never a permanent delete. The clean-up selects only the gone copies first,
+  and not the copies whose notification is off (#106).
 - **Writes** go to a temporary file in `.datamimic/tmp` and are moved into place before their base is recorded. A
   failed local write therefore never advances the known platform version.
 
