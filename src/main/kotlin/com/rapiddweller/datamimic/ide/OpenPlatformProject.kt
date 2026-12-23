@@ -6,6 +6,8 @@ package com.rapiddweller.datamimic.ide
 
 import com.intellij.ide.impl.OpenProjectTask
 import com.intellij.ide.impl.ProjectUtil
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.EDT
@@ -22,6 +24,7 @@ import com.rapiddweller.datamimic.core.PlatformProject
 import com.rapiddweller.datamimic.core.project.OpenPreparation
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
+import com.rapiddweller.datamimic.core.workspace.SyncResult
 import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +153,38 @@ internal suspend fun openPlatformProject(project: Project?, target: PlatformProj
         if (prepared && !projectOpened) platform.lifecycle.abandonOpen(target.id)
     }
 }
+
+/**
+ * Downloads [target] into its folder under [PROJECTS_HOME] without a window and without agents. The folder does not
+ * sync until a window opens it. UI thread.
+ */
+internal suspend fun downloadPlatformProject(project: Project?, target: PlatformProject) {
+    val platform = DatamimicPlatform.getInstance()
+    val origin = (platform.state.value as? AuthState.SignedIn)?.origin ?: return
+    try {
+        val projectRoot = ProjectFolder.locationFor(PROJECTS_HOME, origin, target)
+        val result = withModalProgress(owner(project), "Downloading ${target.name}", Cancellation.cancellable()) {
+            platform.lifecycle.download(FolderIdentity(origin, target.id, target.name), ProjectFolder(projectRoot))
+        }
+        when (result) {
+            SyncResult.Completed -> notifyDownload("Downloaded ${target.name} to $projectRoot.", NotificationType.INFORMATION)
+            is SyncResult.CompletedWithIssues -> notifyDownload(
+                "Downloaded ${target.name} to $projectRoot. These files are not in step with the platform:\n" +
+                    result.issues.take(20).joinToString("\n") { it.path },
+                NotificationType.WARNING,
+            )
+            is SyncResult.NotFinished -> LOG.info("Downloading ${target.id} stopped: the sync did not finish (${result.reason})")
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        LOG.warn("Downloading ${target.id} failed: $e")
+        Messages.showErrorDialog(project, e.message ?: e.javaClass.simpleName, "Cannot Download Project")
+    }
+}
+
+private fun notifyDownload(text: String, type: NotificationType) =
+    NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP).createNotification(text, type).notify(null)
 
 /** Opens without blocking the Welcome screen's event loop. */
 internal suspend fun openDownloadedProject(root: Path) =

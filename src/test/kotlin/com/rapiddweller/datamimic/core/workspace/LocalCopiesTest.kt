@@ -126,6 +126,18 @@ class LocalCopiesTest {
     }
 
     @Test
+    fun `the downloaded copies of a platform are found by project id`() {
+        val first = copy(origin, "p1")
+        copy(origin, "p1", platformDir = "platform.example.com-renamed")
+        copy(otherOrigin, "p2")
+
+        val downloaded = copies.downloaded(origin)
+
+        assertEquals(setOf("p1"), downloaded.keys)
+        assertEquals("the first folder in name order wins", first.root, downloaded.getValue("p1").root)
+    }
+
+    @Test
     fun `the unsynced files of a closed folder are the new and the changed files`() {
         val folder = copy(origin, "p1")
         fun write(path: String, text: String) = folder.root.resolve(path).also { Files.createDirectories(it.parent); Files.writeString(it, text) }

@@ -11,6 +11,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 
 /** A local project folder whose platform project the signed-in user cannot reach now. */
 class OrphanFolder(
@@ -34,6 +36,13 @@ class LocalCopies(private val base: Path) {
         }
 
     /**
+     * The local copy of each project of [origin], by project id. When two folders name the same project, the first
+     * folder in name order wins.
+     */
+    fun downloaded(origin: PlatformOrigin): Map<String, ProjectFolder> =
+        folders(origin).groupBy({ it.second.projectId }, { it.first }).mapValues { it.value.first() }
+
+    /**
      * The folders of [origin] whose project is not in the list of [listProjects] and for which [availability] answers
      * 403 or 404. The second call guards against a project list that does not show every project. A failed list finds
      * nothing, and a failed [availability] call skips its folder.
@@ -42,7 +51,16 @@ class LocalCopies(private val base: Path) {
         val folders = folders(origin)
         if (folders.isEmpty()) return emptyList()
         val known = projectIds(listProjects) ?: return emptyList()
-        return folders.mapNotNull { (folder, identity) -> orphan(folder, identity, known, availability) }
+        val missing = folders.filter { (_, identity) -> identity.projectId !in known }
+        if (missing.isEmpty()) return emptyList()
+        // WHY: each check is one platform round trip; one after the other, a few gone copies took several seconds.
+        val pool = Executors.newFixedThreadPool(minOf(PARALLEL_CHECKS, missing.size)) { Thread(it, "DATAMIMIC local copies").apply { isDaemon = true } }
+        try {
+            val checks = missing.map { (folder, identity) -> CompletableFuture.supplyAsync({ orphan(folder, identity, known, availability) }, pool) }
+            return checks.mapNotNull { it.join() }
+        } finally {
+            pool.shutdown()
+        }
     }
 
     /** [folder] as an orphan. Null when its project is in the list or available, or when a check fails. */
@@ -68,6 +86,11 @@ class LocalCopies(private val base: Path) {
             return null
         }
         return if (answer == ProjectAvailability.AVAILABLE) null else OrphanFolder(folder, identity, answer)
+    }
+
+    private companion object {
+        /** The most project checks that run at the same time. */
+        const val PARALLEL_CHECKS = 4
     }
 
     private fun subfolders(dir: Path): List<Path> {

@@ -21,6 +21,7 @@ import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.LocksApi
 import com.rapiddweller.datamimic.core.workspace.NoEditor
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
+import com.rapiddweller.datamimic.core.workspace.SyncResult
 import com.rapiddweller.datamimic.core.workspace.WorkspaceApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import java.io.IOException
@@ -254,6 +255,30 @@ class ProjectLifecycleTest {
         runBlocking { lifecycle.activate(Window(folder) { listOf(Agent("Junie")) }) }
         assertEquals(ProjectState.Active, lifecycle.state("p1").value)
         assertTrue(lifecycle.workspace("p1") !== session)
+    }
+
+    @Test
+    fun `download without a window syncs the folder, writes no agent, and gives the folder back`() {
+        val result = runBlocking { lifecycle.download(identity, folder) }
+
+        assertEquals(SyncResult.Completed, result)
+        assertEquals(identity, folder.identity())
+        assertTrue(Files.isRegularFile(folder.root.resolve("model/datamimic.xml")))
+        assertEquals("no token and no agent", emptyList<String>(), events)
+        awaitState(ProjectState.Inactive)
+        assertNull(lifecycle.workspace("p1"))
+        ProjectFolder(folder.root).claimForSync().close()
+    }
+
+    @Test
+    fun `download refuses a project that is open in this IDE`() {
+        folder.initializeIdentity(identity)
+        runBlocking { lifecycle.activate(Window(folder) { listOf(Agent("Junie")) }) }
+
+        val error = runCatching { runBlocking { lifecycle.download(identity, folder) } }.exceptionOrNull()
+
+        assertTrue(error is IllegalStateException)
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
     }
 
     @Test

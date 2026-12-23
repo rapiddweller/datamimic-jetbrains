@@ -184,6 +184,28 @@ class ProjectLifecycle(
         }
     }
 
+    /**
+     * Downloads [folder] without a window and without agents, then gives the folder back. The folder does not sync while
+     * no window shows it; *Open Project* syncs it again. Local edits in an existing folder upload like on an open.
+     *
+     * @return [SyncResult.NotFinished] when the sync stops, for example after a sign-out.
+     */
+    suspend fun download(identity: FolderIdentity, folder: ProjectFolder): SyncResult {
+        val project = project(identity.projectId)
+        return project.mutex.withLock {
+            check(project.state.value == ProjectState.Inactive) { "${identity.projectName} is open in this IDE." }
+            check(signedIn == identity.origin) { "Sign in to ${identity.origin.value} first." }
+            project.state.value = ProjectState.Preparing
+            try {
+                val workspace = withContext(Dispatchers.IO) { takeWorkspace(identity, folder, initialize = true) }
+                workspace.syncNow()
+            } finally {
+                // WHY: without a window nothing gives the folder claim back; another IDE can then open the folder.
+                withContext(NonCancellable) { closeLocked(project, release = true)?.await() }
+            }
+        }
+    }
+
     /** The IDE did not open the window after [prepareOpen]. Removes the Junie configuration and gives the workspace back. */
     suspend fun abandonOpen(projectId: String): Unit = withContext(NonCancellable) {
         val project = project(projectId)

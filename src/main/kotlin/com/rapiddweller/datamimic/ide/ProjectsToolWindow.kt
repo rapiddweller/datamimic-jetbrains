@@ -27,19 +27,24 @@ import com.intellij.openapi.wm.WelcomeTabFactory
 import com.intellij.ui.ColoredTreeCellRenderer
 import com.intellij.ui.PopupHandler
 import com.intellij.ui.ScrollPaneFactory
+import com.intellij.ui.JBColor
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.content.ContentFactory
 import com.intellij.ui.treeStructure.Tree
 import com.rapiddweller.datamimic.core.PlatformProject
+import com.rapiddweller.datamimic.core.workspace.OrphanFolder
+import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.awt.Color
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import javax.swing.Icon
@@ -49,10 +54,18 @@ import javax.swing.JTree
 import javax.swing.SwingConstants
 import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
+import javax.swing.tree.TreePath
 
 /** What a row of the DATAMIMIC project list stands for. */
 sealed interface PlatformNode {
-    data class ProjectNode(val project: PlatformProject) : PlatformNode
+    /** A platform project. [copy] is its local copy, or null when it is not downloaded. */
+    data class ProjectNode(val project: PlatformProject, val copy: ProjectFolder? = null) : PlatformNode
+
+    /** A local copy whose platform project is deleted, or that the user cannot reach now. */
+    class GoneNode(val orphan: OrphanFolder) : PlatformNode
+
+    /** The heading of the local copies that are not on the platform. */
+    data class Group(val text: String) : PlatformNode
 
     data class Message(val text: String, val action: MessageAction? = null) : PlatformNode
 }
@@ -60,7 +73,10 @@ sealed interface PlatformNode {
 enum class MessageAction { SIGN_IN, RETRY }
 
 /** Swing tree node that only ever carries a [PlatformNode]. */
-internal class PlatformTreeNode(val node: PlatformNode) : DefaultMutableTreeNode(node)
+internal class PlatformTreeNode(val node: PlatformNode) : DefaultMutableTreeNode(node) {
+    /** The number of files of the local copy that are not on the platform; null until they are counted. */
+    @Volatile var changes: Int? = null
+}
 
 /** Lifecycle owner for the tool window's coroutines of one IDE project. */
 @Service(Service.Level.PROJECT)
@@ -104,12 +120,18 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
         showsRootHandles = false
         cellRenderer = NodeRenderer { active?.identity?.projectId }
     }
-    private val operations = PlatformOperations(project, scope, active, ::selectedNode)
+    private val operations = PlatformOperations(project, scope, active, ::selectedNode, refresh = { loadProjects() })
     internal val toolbarActions = DefaultActionGroup(
         action("Sign In…", AllIcons.General.User, { it is AuthState.SignedOut }, ::signIn),
         action("Refresh", AllIcons.Actions.Refresh, ::isSignedIn) { loadProjects() },
+        operations.cleanUp,
     )
-    internal val contextActions = DefaultActionGroup(operations.openProject)
+    internal val contextActions = DefaultActionGroup(
+        operations.openProject,
+        operations.download,
+        operations.reveal,
+        operations.deleteLocalCopy,
+    )
     private var loadJob: Job? = null
 
     init {
@@ -129,7 +151,7 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
                 when (val node = selectedNode()) {
                     is PlatformNode.ProjectNode -> operations.openProject(node.project)
                     is PlatformNode.Message -> node.action?.let(::runMessageAction)
-                    null -> Unit
+                    is PlatformNode.GoneNode, is PlatformNode.Group, null -> Unit
                 }
             }
         })
@@ -163,13 +185,32 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
         loadJob = scope.launch(Dispatchers.EDT) {
             showMessage(PlatformNode.Message("Loading projects…"))
             try {
-                val origin = (platform.state.value as? AuthState.SignedIn)?.origin
+                val origin = (platform.state.value as? AuthState.SignedIn)?.origin ?: return@launch
                 val projects = withContext(Dispatchers.IO) { platform.projects.list() }
-                origin?.let { platform.localCopies.checkAll(it, projects) }
+                val downloaded = withContext(Dispatchers.IO) { runCatching { platform.localCopies.downloaded(origin) }.getOrDefault(emptyMap()) }
                 root.removeAllChildren()
+                tree.showsRootHandles = false
                 if (projects.isEmpty()) root.add(PlatformTreeNode(PlatformNode.Message("No projects yet.")))
-                projects.forEach { root.add(PlatformTreeNode(PlatformNode.ProjectNode(it))) }
+                // WHY: the local copies are what the user works with; the platform order stays inside each part.
+                val rows = projects.sortedBy { it.id !in downloaded }.map { PlatformTreeNode(PlatformNode.ProjectNode(it, downloaded[it.id])) }
+                rows.forEach(root::add)
                 model.reload()
+                // WHY: the gone copies need one platform round trip each; the list must not wait for them.
+                coroutineScope {
+                    launch { countChanges(rows) }
+                    val gone = withContext(Dispatchers.IO) { runCatching { platform.localCopies.gone(origin, projects) }.getOrDefault(emptyList()) }
+                    if (gone.isNotEmpty()) {
+                        val goneRows = gone.map { PlatformTreeNode(PlatformNode.GoneNode(it)) }
+                        val group = PlatformTreeNode(PlatformNode.Group("Not on the platform (${goneRows.size})"))
+                        goneRows.forEach(group::add)
+                        // WHY: the gone copies need a decision, so they come first and open.
+                        root.insert(group, 0)
+                        tree.showsRootHandles = true
+                        model.nodesWereInserted(root, intArrayOf(0))
+                        tree.expandPath(TreePath(arrayOf<Any>(root, group)))
+                        countChanges(goneRows)
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -177,6 +218,21 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
             }
         }
     }
+
+    /** Counts the local changes of each copy in the background, and updates its row when the count is ready. */
+    private suspend fun countChanges(rows: List<PlatformTreeNode>) {
+        for (row in rows) {
+            val (folder, projectId) = when (val node = row.node) {
+                is PlatformNode.ProjectNode -> (node.copy ?: continue) to node.project.id
+                is PlatformNode.GoneNode -> node.orphan.folder to node.orphan.identity.projectId
+                else -> continue
+            }
+            val count = withContext(Dispatchers.IO) { runCatching { platform.localCopies.localChanges(folder, projectId).size }.getOrNull() }
+            row.changes = count ?: -1
+            model.nodeChanged(row)
+        }
+    }
+
 
     private fun showMessage(message: PlatformNode.Message) {
         root.removeAllChildren()
@@ -221,15 +277,53 @@ private class NodeRenderer(private val activeProjectId: () -> String?) : Colored
         if (value !is PlatformTreeNode) return
         when (val node = value.node) {
             is PlatformNode.ProjectNode -> {
-                icon = AllIcons.Nodes.Module
-                if (node.project.id == activeProjectId()) {
-                    append(node.project.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                    append("  this window", SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                } else {
-                    append(node.project.name)
+                val thisWindow = node.project.id == activeProjectId()
+                val place = when {
+                    node.copy == null -> Place.NOT_DOWNLOADED
+                    thisWindow -> Place.THIS_WINDOW
+                    else -> Place.DOWNLOADED
                 }
+                // WHY: a project that is only on the platform looks faded, so the local copies stand out at a glance.
+                icon = if (place == Place.NOT_DOWNLOADED) NOT_DOWNLOADED_ICON else AllIcons.Nodes.Module
+                val nameStyle = when (place) {
+                    Place.NOT_DOWNLOADED -> SimpleTextAttributes.GRAYED_ATTRIBUTES
+                    Place.THIS_WINDOW -> SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES
+                    Place.DOWNLOADED -> SimpleTextAttributes.REGULAR_ATTRIBUTES
+                }
+                append(node.project.name, nameStyle)
+                append("  ${place.text}", place.style)
+                if (node.copy != null) append(" · ${changes(value.changes)}", changesAttributes(value.changes))
+            }
+            is PlatformNode.GoneNode -> {
+                icon = AllIcons.General.Warning
+                append(node.orphan.identity.projectName)
+                append("  ${goneText(node.orphan.availability)} · ${changes(value.changes)}", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                toolTipText = node.orphan.folder.root.toString()
+            }
+            is PlatformNode.Group -> {
+                icon = AllIcons.Nodes.Folder
+                append(node.text, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
             }
             is PlatformNode.Message -> append(node.text, if (node.action != null) SimpleTextAttributes.LINK_PLAIN_ATTRIBUTES else SimpleTextAttributes.GRAYED_ATTRIBUTES)
         }
     }
 }
+
+/** Where a platform project is on this computer, with the color of its state text. */
+private enum class Place(val text: String, val style: SimpleTextAttributes) {
+    NOT_DOWNLOADED("not downloaded", SimpleTextAttributes.GRAYED_ATTRIBUTES),
+    DOWNLOADED("downloaded", SimpleTextAttributes(SimpleTextAttributes.STYLE_PLAIN, JBColor(Color(0x3E8635), Color(0x6AAB73)))),
+    THIS_WINDOW("opening", SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, JBColor(Color(0x2F65CA), Color(0x548AF7)))),
+}
+
+private val NOT_DOWNLOADED_ICON: Icon = IconLoader.getDisabledIcon(AllIcons.Nodes.Module)
+
+private fun changes(count: Int?): String = when (count) {
+    null -> "checking…"
+    -1 -> "cannot read the folder"
+    else -> changesText(count)
+}
+
+/** A copy with files that are not on the platform stands out; the user can lose them. */
+private fun changesAttributes(count: Int?): SimpleTextAttributes =
+    if (count != null && count > 0) SimpleTextAttributes.ERROR_ATTRIBUTES else SimpleTextAttributes.GRAYED_ATTRIBUTES
