@@ -192,7 +192,10 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
                 tree.showsRootHandles = false
                 if (projects.isEmpty()) root.add(PlatformTreeNode(PlatformNode.Message("No projects yet.")))
                 // WHY: the local copies are what the user works with; the platform order stays inside each part.
-                val rows = projects.sortedBy { it.id !in downloaded }.map { PlatformTreeNode(PlatformNode.ProjectNode(it, downloaded[it.id])) }
+                // Order: opening, downloaded, not downloaded. The gone group goes above them later.
+                val activeId = active?.identity?.projectId
+                val rows = projects.sortedBy { listPlace(it.id, activeId, downloaded.keys) }
+                    .map { PlatformTreeNode(PlatformNode.ProjectNode(it, downloaded[it.id])) }
                 rows.forEach(root::add)
                 model.reload()
                 // WHY: the gone copies need one platform round trip each; the list must not wait for them.
@@ -262,6 +265,13 @@ internal class ProjectsPanel(private val project: Project?, private val scope: C
 
             override fun actionPerformed(e: AnActionEvent) = perform()
         }
+}
+
+/** The place of a platform project in the list: 0 opening, 1 downloaded, 2 not downloaded. */
+internal fun listPlace(projectId: String, activeId: String?, downloaded: Set<String>): Int = when {
+    projectId !in downloaded -> 2
+    projectId == activeId -> 0
+    else -> 1
 }
 
 private class NodeRenderer(private val activeProjectId: () -> String?) : ColoredTreeCellRenderer() {
