@@ -152,6 +152,20 @@ class SessionTest {
     }
 
     @Test
+    fun `the availability of a project follows the status of its read`() {
+        sessions.login(platform.origin, "ada@example.com", "secret")
+        val projects = ProjectsApi(transport)
+
+        assertEquals(ProjectAvailability.AVAILABLE, projects.availability("p1"))
+        platform.projectReadStatus = 404
+        assertEquals(ProjectAvailability.DELETED, projects.availability("p1"))
+        platform.projectReadStatus = 403
+        assertEquals(ProjectAvailability.NO_ACCESS, projects.availability("p1"))
+        platform.projectReadStatus = 500
+        assertEquals(500, assertThrows(PlatformException::class.java) { projects.availability("p1") }.status)
+    }
+
+    @Test
     fun `lists all project pages`() {
         sessions.login(platform.origin, "ada@example.com", "secret")
         platform.projectPages += page(project("a"), next = 2)

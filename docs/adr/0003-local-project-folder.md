@@ -67,6 +67,18 @@ flowchart LR
 - **Read-only platform files** (shared from global projects) are written read-only and restored if changed.
 - **Safety at the boundary.** Platform paths are checked segment by segment, must stay inside the folder and must
   not pass through a link. Names that differ only in case are skipped and reported.
+- **A project that is gone.** After a sign-in, when the tool window lists the projects, and after a 403 or 404 in an
+  open window, the plugin compares the local copies of the current platform with the project list. For a project
+  that is not in the list, it asks `GET /api/v2/projects/{id}`. Only a 404 (deleted) or a 403 (no access) makes the
+  copy gone. The workspace of an open window then stops its sync and its live updates; the local files stay. After a
+  sign-in, one notification names the gone copies. An open window shows one notification for its own project (#106).
+- **Local copies in the tool window.** Each project row tells whether it is downloaded, open, and how many files are
+  not on the platform. A closed copy compares its files with their known versions only, so the row cannot tell
+  whether the platform has newer files. Gone copies show in the group *Not on the platform*. *Download* syncs a
+  project into its folder without a window and without agents; the folder then does not sync until a window opens
+  it. *Delete Local Copy…* and *Clean Up Local Copies…* list the files that are not on the platform, close the windows
+  of the folder, and use the system Trash, never a permanent delete. The clean-up selects only the gone copies first,
+  and not the copies whose notification is off (#106).
 - **Writes** go to a temporary file in `.datamimic/tmp` and are moved into place before their base is recorded. A
   failed local write therefore never advances the known platform version.
 

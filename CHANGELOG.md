@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+- Tell the user when the platform no longer has the project of a local folder. Before, the folder stayed on the disk without a message, and an open window only said that the platform "refused live lock updates". Now the plugin compares the folders under `~/DATAMIMIC` with the project list after a sign-in, when the tool window loads, and when an open window gets 403 or 404. For a project that is not in the list, it asks the platform for the project. Only a 404 (deleted) or a 403 (no access) counts.
+- Show one notification after a sign-in for all local copies whose project is gone, with *Clean Up Local Copies…*, *Don't Show Again* and the reveal action for the folder of the platform. The reveal action opens the folder in the file manager. Its name comes from the system, such as *Reveal in Finder* on macOS. The notification names five copies at most; the tool window and the clean-up list all of them. An open window shows one notification for its own project, with *Move to Trash…*, *Don't Show Again* and the reveal action. *Don't Show Again* stops the notification for these copies, also after an IDE restart. The tool window still lists them under *Not on the platform*.
+- Show the state of each project in the DATAMIMIC tool window: not downloaded, downloaded, or opening (the project of this window), and the number of files that are not on the platform. For a closed copy, the plugin knows only the local side, so the row says "no local changes", not "synced". Copies whose project is gone show first, in the group *Not on the platform*. The project of this window comes next, then the downloaded projects, then the projects that are not downloaded.
+- Add *Download* to the tool window. It downloads a project into its folder under `~/DATAMIMIC` without a window and without agents. The folder syncs again when you open it.
+- Add *Delete Local Copy…* and *Clean Up Local Copies…* to the tool window. They list the files that are not on the platform, close the windows of the folder, and move it to the system Trash. The project stays on the platform. The clean-up selects only the copies whose project is gone and whose notification is on; you select the others yourself. When the system has no Trash, the plugin keeps the folder.
+- Stop the sync retries and the live updates of an open project that the platform no longer has. The local files stay. Before, each save started a sync pass that failed again.
+- Stop the live updates when the platform answers 404 for a project. Before, the plugin tried to connect again without end.
+
 ## [0.8.1]
 
 Use the new plugin icon, and describe the agent tools of DATAMIMIC Platform 5.0.

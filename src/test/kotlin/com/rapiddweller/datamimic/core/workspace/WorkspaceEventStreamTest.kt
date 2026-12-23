@@ -77,6 +77,18 @@ class WorkspaceEventStreamTest {
     }
 
     @Test
+    fun `a handshake for an unknown project stops the stream in its own state without retrying`() {
+        server.refuseWith = 404
+        server.serve()
+
+        stream.start()
+
+        assertEquals(listOf(StreamState.CONNECTING, StreamState.NOT_FOUND), awaitStates(StreamState.NOT_FOUND))
+        Thread.sleep(1_000)
+        assertEquals("no retry after a 404", 1, handshakes.size)
+    }
+
+    @Test
     fun `a stream closed while it waits to reconnect never connects again`() {
         server.serve { connection -> connection.close(1011) }
 

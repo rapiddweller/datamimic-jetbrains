@@ -21,6 +21,7 @@ import com.rapiddweller.datamimic.core.workspace.FolderIdentity
 import com.rapiddweller.datamimic.core.workspace.LocksApi
 import com.rapiddweller.datamimic.core.workspace.NoEditor
 import com.rapiddweller.datamimic.core.workspace.ProjectFolder
+import com.rapiddweller.datamimic.core.workspace.SyncResult
 import com.rapiddweller.datamimic.core.workspace.WorkspaceApi
 import com.rapiddweller.datamimic.core.workspace.WorkspaceSession
 import java.io.IOException
@@ -225,6 +226,67 @@ class ProjectLifecycleTest {
         assertEquals(0, platform.tokenCreateCalls)
         assertTrue(window.reports.single() is ProjectEvent.ActivationFailed)
         assertEquals(ProjectState.Inactive, lifecycle.state("p1").value)
+    }
+
+    @Test
+    fun `a project that is gone stops its workspace, stays stopped after a sign-in, and connects again after the window reopens`() {
+        folder.initializeIdentity(identity)
+        val window = Window(folder) { listOf(Agent("Junie")) }
+        runBlocking { lifecycle.activate(window) }
+        val session = checkNotNull(lifecycle.workspace("p1"))
+        val renewals = platform.tokenCreateCalls
+
+        runBlocking { lifecycle.projectGone("p1").join() }
+        Thread.sleep(200)
+        val treeReads = platform.treeReads
+        session.requestSync()
+        runBlocking { lifecycle.signedIn(platform.origin).join() }
+        Thread.sleep(300)
+
+        assertEquals("a stopped workspace does not sync", treeReads, platform.treeReads)
+        assertEquals("the stopped workspace is not replaced", session, lifecycle.workspace("p1"))
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
+        assertEquals("no new token for a gone project", renewals, platform.tokenCreateCalls)
+
+        runBlocking { lifecycle.deactivate(window) }
+        awaitState(ProjectState.Inactive)
+        assertNull(lifecycle.workspace("p1"))
+
+        runBlocking { lifecycle.activate(Window(folder) { listOf(Agent("Junie")) }) }
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
+        assertTrue(lifecycle.workspace("p1") !== session)
+    }
+
+    @Test
+    fun `download without a window syncs the folder, writes no agent, and gives the folder back`() {
+        val result = runBlocking { lifecycle.download(identity, folder) }
+
+        assertEquals(SyncResult.Completed, result)
+        assertEquals(identity, folder.identity())
+        assertTrue(Files.isRegularFile(folder.root.resolve("model/datamimic.xml")))
+        assertEquals("no token and no agent", emptyList<String>(), events)
+        awaitState(ProjectState.Inactive)
+        assertNull(lifecycle.workspace("p1"))
+        ProjectFolder(folder.root).claimForSync().close()
+    }
+
+    @Test
+    fun `download refuses a project that is open in this IDE`() {
+        folder.initializeIdentity(identity)
+        runBlocking { lifecycle.activate(Window(folder) { listOf(Agent("Junie")) }) }
+
+        val error = runCatching { runBlocking { lifecycle.download(identity, folder) } }.exceptionOrNull()
+
+        assertTrue(error is IllegalStateException)
+        assertEquals(ProjectState.Active, lifecycle.state("p1").value)
+    }
+
+    @Test
+    fun `a gone project that is not open in this IDE changes nothing`() {
+        runBlocking { lifecycle.projectGone("p1").join() }
+
+        assertEquals(ProjectState.Inactive, lifecycle.state("p1").value)
+        assertNull(lifecycle.workspace("p1"))
     }
 
     @Test

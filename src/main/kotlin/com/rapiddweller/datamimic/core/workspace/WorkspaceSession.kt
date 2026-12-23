@@ -57,6 +57,12 @@ sealed interface WorkspaceUpdate {
 
     data class StreamChanged(val state: StreamState) : WorkspaceUpdate
 
+    /**
+     * The platform answered 403 or 404 for this project: the live updates, the tree or a sync pass. The project can be
+     * deleted, or the user lost access to it. The caller checks the project list before it tells the user.
+     */
+    data object ProjectUnavailable : WorkspaceUpdate
+
     /** Files deleted locally, but not in the IDE; they stay on the platform until the user decides. Empty when none are left. */
     data class MissingLocally(val paths: Set<String>) : WorkspaceUpdate
 
@@ -157,6 +163,7 @@ class WorkspaceSession(
             if (state != StreamState.LIVE) locks.onStreamDown()
             if (state == StreamState.LIVE) saver.retryTransientFailures()
             updatesFlow.tryEmit(WorkspaceUpdate.StreamChanged(state))
+            if (state == StreamState.REFUSED || state == StreamState.NOT_FOUND) updatesFlow.tryEmit(WorkspaceUpdate.ProjectUnavailable)
         },
         log = log,
     )
@@ -364,8 +371,9 @@ class WorkspaceSession(
                 refreshTree()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 // The next workspace event retries the refresh.
+                if (e.isProjectUnavailable()) updatesFlow.tryEmit(WorkspaceUpdate.ProjectUnavailable)
             }
         }
     }

@@ -141,6 +141,9 @@ class ProjectLifecycle(
         var renewal: Job? = null
         var reconnect: Job? = null
         val schedule = McpRenewalSchedule(clock)
+
+        /** [projectGone] stopped the workspace. The project does not connect again until it closes. */
+        var gone = false
     }
 
     fun state(projectId: String): StateFlow<ProjectState> = project(projectId).state.asStateFlow()
@@ -177,6 +180,28 @@ class ProjectLifecycle(
                 OpenPreparation.Prepared(unconfirmed, publication.failures + publication.warnings)
             } finally {
                 if (!prepared) withContext(NonCancellable) { closeLocked(project, release = true)?.await() }
+            }
+        }
+    }
+
+    /**
+     * Downloads [folder] without a window and without agents, then gives the folder back. The folder does not sync while
+     * no window shows it; *Open Project* syncs it again. Local edits in an existing folder upload like on an open.
+     *
+     * @return [SyncResult.NotFinished] when the sync stops, for example after a sign-out.
+     */
+    suspend fun download(identity: FolderIdentity, folder: ProjectFolder): SyncResult {
+        val project = project(identity.projectId)
+        return project.mutex.withLock {
+            check(project.state.value == ProjectState.Inactive) { "${identity.projectName} is open in this IDE." }
+            check(signedIn == identity.origin) { "Sign in to ${identity.origin.value} first." }
+            project.state.value = ProjectState.Preparing
+            try {
+                val workspace = withContext(Dispatchers.IO) { takeWorkspace(identity, folder, initialize = true) }
+                workspace.syncNow()
+            } finally {
+                // WHY: without a window nothing gives the folder claim back; another IDE can then open the folder.
+                withContext(NonCancellable) { closeLocked(project, release = true)?.await() }
             }
         }
     }
@@ -260,6 +285,24 @@ class ProjectLifecycle(
         }
     }
 
+    /**
+     * The platform does not have [projectId] now, or the user lost access to it. The workspace stops its sync and its
+     * live updates, and it forgets its edit locks. The local files stay. The agents stay until the last window closes.
+     * A later sign-in does not start the workspace again; the window must close and open again.
+     */
+    fun projectGone(projectId: String): Job = scope.launch {
+        val project = synchronized(lock) { projects[projectId] } ?: return@launch
+        project.mutex.withLock {
+            if (project.state.value == ProjectState.Inactive || project.state.value == ProjectState.Closing) return@withLock
+            project.gone = true
+            // WHY: a token renewal for a deleted project only fails and retries.
+            project.renewal?.cancel()
+            project.reconnect?.cancel()
+            project.schedule.reset()
+            registry.value(projectId)?.beginShutdown(release = false)
+        }
+    }
+
     /** True when open workspaces belong to another platform than [origin]. A sign-in to [origin] must close them first. */
     fun belongsToOtherPlatform(origin: PlatformOrigin): Boolean = synchronized(lock) { workspacesOrigin.let { it != null && it != origin } }
 
@@ -310,6 +353,7 @@ class ProjectLifecycle(
 
     /** Returns true when it published to the agents. */
     private suspend fun connectLocked(project: Project): Boolean {
+        if (project.gone) return false
         val window = owner(project) ?: return false
         val origin = signedIn ?: return false
         if (origin != window.identity.origin) {
@@ -378,6 +422,7 @@ class ProjectLifecycle(
         val self = currentCoroutineContext()[Job]
         listOf(project.renewal, project.reconnect).forEach { if (it !== self) it?.cancel() }
         project.schedule.reset()
+        project.gone = false
         project.state.value = ProjectState.Closing
         project.connection?.let { report(withContext(Dispatchers.IO) { it.unregisterAgents() }) }
         project.connection = null

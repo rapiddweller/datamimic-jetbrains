@@ -5,6 +5,7 @@
 package com.rapiddweller.datamimic.ide
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.actions.RevealFileAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -19,6 +20,7 @@ import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.rapiddweller.datamimic.core.PlatformProject
 import com.rapiddweller.datamimic.core.generation.TaskType
 import com.rapiddweller.datamimic.core.workspace.FolderIdentity
+import com.rapiddweller.datamimic.core.workspace.ProjectFolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,8 +49,28 @@ internal class PlatformOperations(
     private val active: ActiveProject?,
     private val selection: () -> PlatformNode?,
     private val open: suspend (Project?, PlatformProject) -> Unit = ::openPlatformProject,
+    /** Loads the project list again after a download or a removal. */
+    private val refresh: () -> Unit = {},
 ) {
     private val platform = DatamimicPlatform.getInstance()
+
+    val download = action("Download", AllIcons.Actions.Download, { it is PlatformNode.ProjectNode && it.copy == null }) { node ->
+        if (node is PlatformNode.ProjectNode) afterward { downloadPlatformProject(project, node.project) }
+    }
+
+    val reveal = action(RevealFileAction.getActionName(), AllIcons.Actions.MenuOpen, { localCopy(it) != null }) { node ->
+        localCopy(node)?.let { RevealFileAction.openDirectory(it.first.root) }
+    }
+
+    val deleteLocalCopy = action("Delete Local Copy…", AllIcons.Actions.GC, { localCopy(it) != null }) { node ->
+        val (folder, identity) = localCopy(node) ?: return@action
+        afterward { platform.localCopies.deleteLocalCopy(project, folder, identity, onPlatform = node is PlatformNode.ProjectNode) }
+    }
+
+    val cleanUp = action("Clean Up Local Copies…", AllIcons.Actions.GC, { true }) {
+        val origin = (platform.state.value as? AuthState.SignedIn)?.origin ?: return@action
+        afterward { platform.localCopies.cleanUp(project, origin) }
+    }
 
     val openProject = action("Open Project", AllIcons.Actions.MenuOpen, { it is PlatformNode.ProjectNode && !isActive(it) }) { node ->
         if (node is PlatformNode.ProjectNode) openProject(node.project)
@@ -61,6 +83,31 @@ internal class PlatformOperations(
     fun openProject(target: PlatformProject) {
         // WHY: opening a project disposes the Welcome screen and its panel scope.
         platform.scope.launch(Dispatchers.EDT) { open(project, target) }
+    }
+
+    /**
+     * Runs [block] on the app scope: a removal can close the window of this panel. Then the panel loads its list again,
+     * unless its scope ended with the window.
+     */
+    private fun afterward(block: suspend () -> Unit) {
+        platform.scope.launch(Dispatchers.EDT) {
+            try {
+                block()
+            } finally {
+                scope.launch(Dispatchers.EDT) { refresh() }
+            }
+        }
+    }
+
+    /** The local copy of [node] and its identity, or null when the row has none. */
+    private fun localCopy(node: PlatformNode?): Pair<ProjectFolder, FolderIdentity>? = when (node) {
+        is PlatformNode.ProjectNode -> node.copy?.let { folder ->
+            val origin = (platform.state.value as? AuthState.SignedIn)?.origin
+            val identity = folder.identity() ?: origin?.let { FolderIdentity(it, node.project.id, node.project.name) }
+            identity?.let { folder to it }
+        }
+        is PlatformNode.GoneNode -> node.orphan.folder to node.orphan.identity
+        else -> null
     }
 
     fun signOut() = perform("Sign Out Failed") {

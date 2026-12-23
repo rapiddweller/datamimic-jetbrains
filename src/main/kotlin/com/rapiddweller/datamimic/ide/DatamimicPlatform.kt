@@ -149,6 +149,9 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         },
     )
 
+    /** Tells the user about local copies whose platform project is gone. */
+    val localCopies = LocalCopyCleanup(this)
+
     /** The artifacts of [identity]'s project, on its platform. */
     fun artifacts(identity: FolderIdentity) = ArtifactService(generation.boundTo(identity.origin), identity.projectId)
 
@@ -173,6 +176,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
             }
             if (restored is AuthState.SignedIn) lifecycle.signedIn(restored.origin)
             publishAuth(restored)
+            if (restored is AuthState.SignedIn) localCopies.checkAll(restored.origin)
         }
     }
 
@@ -213,6 +217,7 @@ class DatamimicPlatform(internal val scope: CoroutineScope) : Disposable {
         // WHY: after an expired session, open workspaces keep their unconfirmed edits and only need live updates again.
         lifecycle.signedIn(origin)
         publishAuth(AuthState.SignedIn(account.me(), origin))
+        localCopies.checkAll(origin)
     }
 
     /**

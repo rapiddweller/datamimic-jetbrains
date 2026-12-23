@@ -145,8 +145,10 @@ internal class ProjectSync(
                     pass()
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     // Offline or signed out: the next change or reconnect starts another pass.
+                    // WHY: a 403 or 404 does not go away by itself; the user must learn that the project is gone.
+                    if (e.isProjectUnavailable()) onUpdate(WorkspaceUpdate.ProjectUnavailable)
                 }
             }
         }
@@ -538,6 +540,9 @@ interface LocalEditor {
     /** [files] were written or deleted outside the editor. */
     fun filesChanged(files: Collection<Path>)
 }
+
+/** The platform answered 403 or 404 for a request of the whole project. */
+internal fun Exception.isProjectUnavailable(): Boolean = this is PlatformException && (status == 403 || status == 404)
 
 private suspend inline fun ignoreMissing(block: suspend () -> Unit) {
     try {
